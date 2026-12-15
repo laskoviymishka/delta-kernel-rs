@@ -37,6 +37,16 @@ fn add(detailed: bool) -> Add {
             manifest: "metadata/leaf.parquet".to_owned(),
             pos: 3,
         }),
+        #[cfg(feature = "column-updates-in-dev")]
+        column_files: detailed.then(|| {
+            vec![crate::actions::ColumnFileDescriptor {
+                field_ids: vec![1, 2147483539],
+                location: "columns.parquet".to_owned(),
+                file_size_in_bytes: 789,
+            }]
+        }),
+        #[cfg(feature = "column-updates-in-dev")]
+        file_commit_version: detailed.then_some(12),
     }
 }
 
@@ -56,6 +66,10 @@ fn remove(detailed: bool) -> Remove {
         default_row_commit_version: added.default_row_commit_version,
         #[cfg(feature = "adaptive-metadata-in-dev")]
         back_reference: added.back_reference,
+        #[cfg(feature = "column-updates-in-dev")]
+        column_files: added.column_files,
+        #[cfg(feature = "column-updates-in-dev")]
+        file_commit_version: added.file_commit_version,
     }
 }
 
@@ -132,6 +146,25 @@ where
     let plan = PlanBuilder::values(schema, vec![row])?.build()?;
     let actual: Vec<T> = SyncPlanExecutor::default().execute_plan_into(plan)?;
     // THEN: annotated maps drop injected nulls while Add tags retain their null values.
+    assert_eq!(actual, vec![expected]);
+    Ok(())
+}
+
+#[cfg(feature = "column-updates-in-dev")]
+#[test]
+fn empty_column_files_round_trip() -> KernelResult<()> {
+    // GIVEN: a present, empty descriptor list rather than an absent list.
+    let expected = Add {
+        column_files: Some(vec![]),
+        ..add(false)
+    };
+    let (schema, row) = StructData::from(expected.clone()).into_parts();
+
+    // WHEN: decoding the action through typed plan execution.
+    let plan = PlanBuilder::values(schema, vec![row])?.build()?;
+    let actual: Vec<Add> = SyncPlanExecutor::default().execute_plan_into(plan)?;
+
+    // THEN: the typed empty list is preserved instead of becoming null.
     assert_eq!(actual, vec![expected]);
     Ok(())
 }

@@ -6,6 +6,8 @@ use std::sync::Arc;
 use super::TryFromStructRows;
 use crate::engine_data::{EngineData, GetData, RowVisitor};
 use crate::expressions::{ArrayData, MapData, Scalar, StructData};
+#[cfg(feature = "column-updates-in-dev")]
+use crate::schema::ColumnNamesAndTypes;
 use crate::schema::{
     ColumnName, DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema,
 };
@@ -46,6 +48,41 @@ enum FieldReader<'a> {
         fields: Vec<FieldReader<'a>>,
         nulls: Vec<bool>,
     },
+}
+
+#[cfg(feature = "column-updates-in-dev")]
+struct StructListVisitor {
+    schema: SchemaRef,
+    columns: ColumnNamesAndTypes,
+    values: Vec<Scalar>,
+}
+
+#[cfg(feature = "column-updates-in-dev")]
+impl RowVisitor for StructListVisitor {
+    fn selected_column_names_and_types(&self) -> (&[ColumnName], &[DataType]) {
+        self.columns.as_ref()
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        if getters.len() != self.schema.num_fields() {
+            return Err(KernelError::internal_error(
+                "Struct list getter count disagrees with schema",
+            ));
+        }
+        for row in 0..row_count {
+            let values = self
+                .schema
+                .fields()
+                .zip(getters)
+                .map(|(field, getter)| read_scalar(*getter, row, field))
+                .collect::<KernelResult<Vec<_>>>()?;
+            self.values.push(Scalar::Struct(StructData::try_new(
+                self.schema.clone(),
+                values,
+            )?));
+        }
+        Ok(())
+    }
 }
 
 fn read_fields<'a>(
@@ -116,7 +153,27 @@ pub(crate) fn ensure_supported(field: &StructField) -> KernelResult<()> {
         | &DataType::BINARY
         | &DataType::DATE => true,
         DataType::Array(array) => {
-            array.element_type() == &DataType::STRING && !array.contains_null()
+            !array.contains_null()
+                && match array.element_type() {
+                    &DataType::STRING => true,
+                    #[cfg(feature = "column-updates-in-dev")]
+                    &DataType::INTEGER => true,
+                    #[cfg(feature = "column-updates-in-dev")]
+                    DataType::Struct(fields) if fields.num_fields() > 0 => {
+                        if fields.fields().any(|field| {
+                            matches!(field.data_type(), DataType::Struct(_))
+                                || matches!(field.data_type(), DataType::Array(array)
+                                    if array.element_type() != &DataType::STRING
+                                        && array.element_type() != &DataType::INTEGER)
+                        }) {
+                            false
+                        } else {
+                            fields.fields().try_for_each(ensure_supported)?;
+                            true
+                        }
+                    }
+                    _ => false,
+                }
         }
         DataType::Map(map) => {
             map.key_type() == &DataType::STRING && map.value_type() == &DataType::STRING
@@ -174,22 +231,41 @@ fn read_scalar<'a>(
         &DataType::BINARY => getter
             .get_binary(row, name)?
             .map(|value| Scalar::Binary(value.to_vec())),
-        DataType::Array(_) => getter
-            .get_list(row, name)?
-            .map(|list| {
-                list.iter()
-                    .enumerate()
-                    .map(|(index, value)| {
-                        value.map(str::to_owned).ok_or_else(|| {
-                            KernelError::invalid_struct_data(format!(
-                                "String list element at index {index} cannot be null"
-                            ))
+        DataType::Array(array) => match array.element_type() {
+            #[cfg(feature = "column-updates-in-dev")]
+            &DataType::INTEGER => getter
+                .get_int_list(row, name)?
+                .map(|values| Scalar::Array(ArrayData::from(values))),
+            #[cfg(feature = "column-updates-in-dev")]
+            DataType::Struct(schema) => getter
+                .get_struct_list(row, name)?
+                .map(|list| {
+                    let mut visitor = StructListVisitor {
+                        schema: Arc::new(schema.as_ref().clone()),
+                        columns: schema.leaves(None),
+                        values: Vec::new(),
+                    };
+                    list.visit_with(&mut visitor)?;
+                    ArrayData::try_new(array.as_ref().clone(), visitor.values).map(Scalar::Array)
+                })
+                .transpose()?,
+            _ => getter
+                .get_list(row, name)?
+                .map(|list| {
+                    list.iter()
+                        .enumerate()
+                        .map(|(index, value)| {
+                            value.map(str::to_owned).ok_or_else(|| {
+                                KernelError::invalid_struct_data(format!(
+                                    "String list element at index {index} cannot be null"
+                                ))
+                            })
                         })
-                    })
-                    .collect::<KernelResult<Vec<_>>>()
-                    .map(|values| Scalar::Array(ArrayData::from(values)))
-            })
-            .transpose()?,
+                        .collect::<KernelResult<Vec<_>>>()
+                        .map(|values| Scalar::Array(ArrayData::from(values)))
+                })
+                .transpose()?,
+        },
         DataType::Map(map_type) => getter.get_map(row, name)?.map(|map| {
             if map_type.value_contains_null() {
                 let mut entries: HashMap<_, _> = map
@@ -218,6 +294,29 @@ fn read_scalar<'a>(
 mod tests {
     use super::*;
     use crate::arrow::array::Date32Array;
+
+    #[cfg(feature = "column-updates-in-dev")]
+    #[rstest::rstest]
+    #[case::nullable_integers(DataType::INTEGER, true)]
+    #[case::nullable_structs(crate::schema::schema! { not_null "id": INTEGER }.into(), true)]
+    #[case::empty_structs(StructType::new_unchecked([]).into(), false)]
+    #[case::nested_structs(crate::schema::schema! {
+        nullable "child": { not_null "id": INTEGER }
+    }.into(), false)]
+    #[case::nested_struct_lists(crate::schema::schema! {
+        not_null "children": (crate::schema::ArrayType::new(
+            crate::schema::schema! { not_null "id": INTEGER }, false))
+    }.into(), false)]
+    fn unsupported_struct_list_shapes(#[case] element_type: DataType, #[case] nullable: bool) {
+        let field = StructField::nullable(
+            "items",
+            crate::schema::ArrayType::new(element_type, nullable),
+        );
+        crate::unit_test_utils::assert_result_error_with_message(
+            ensure_supported(&field),
+            "unsupported type",
+        );
+    }
 
     #[test]
     fn dates_preserve_values_and_nulls() -> KernelResult<()> {

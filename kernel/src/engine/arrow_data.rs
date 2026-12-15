@@ -175,11 +175,11 @@ impl ProvidesColumnsAndFields for StructArray {
 }
 
 /// Tracks the state of a column during extraction
-enum ColumnState<'a> {
+enum ColumnState<'a, 'schema> {
     /// Parent path used for traversal into nested structs
     Parent,
     /// Leaf column awaiting a getter to be extracted
-    AwaitingGetter(&'a DataType),
+    AwaitingGetter(&'schema DataType),
     /// Leaf column with getter successfully extracted
     HasGetter(&'a dyn GetData<'a>),
 }
@@ -355,7 +355,7 @@ impl EngineData for ArrowEngineData {
 impl ArrowEngineData {
     fn extract_columns<'a>(
         path: &mut Vec<String>,
-        column_map: &mut HashMap<ColumnName, ColumnState<'a>>,
+        column_map: &mut HashMap<ColumnName, ColumnState<'a, '_>>,
         data: &'a dyn ProvidesColumnsAndFields,
     ) -> KernelResult<()> {
         for (column, field) in data.columns().iter().zip(data.fields()) {
@@ -543,6 +543,11 @@ impl ArrowEngineData {
                     ))
                 );
                 col_as_list_like(is_struct_type).ok_or("array<struct>")
+            }
+            #[cfg(feature = "column-updates-in-dev")]
+            DataType::Array(array) if array.element_type() == &DataType::INTEGER => {
+                col_as_list_like(|data_type| matches!(data_type, ArrowDataType::Int32))
+                    .ok_or("array<int>")
             }
             DataType::Array(_) => {
                 trace!("Pushing list for {}", ColumnName::new(path));

@@ -82,6 +82,54 @@ pub(crate) static PROTOCOL_LEAVES: LazyLock<ColumnNamesAndTypes> =
 /// Number of leaf getters that make up a deletion vector descriptor.
 const DELETION_VECTOR_GETTER_COUNT: usize = 5;
 
+#[cfg(feature = "column-updates-in-dev")]
+#[derive(Default)]
+struct ColumnFileVisitor {
+    files: Vec<ColumnFileDescriptor>,
+}
+
+#[cfg(feature = "column-updates-in-dev")]
+impl RowVisitor for ColumnFileVisitor {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        static LEAVES: LazyLock<ColumnNamesAndTypes> =
+            LazyLock::new(|| ColumnFileDescriptor::to_schema().leaves(None));
+        LEAVES.as_ref()
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        require!(
+            getters.len() == 3,
+            KernelError::internal_error("Wrong number of column file getters")
+        );
+        for row_index in 0..row_count {
+            let field_ids = getters[0]
+                .get_int_list(row_index, "fieldIds")?
+                .ok_or_else(|| KernelError::missing_data("fieldIds"))?;
+            self.files.push(ColumnFileDescriptor {
+                field_ids,
+                location: getters[1].get(row_index, "location")?,
+                file_size_in_bytes: getters[2].get(row_index, "fileSizeInBytes")?,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "column-updates-in-dev")]
+fn visit_column_files<'a>(
+    row_index: usize,
+    getter: &'a dyn GetData<'a>,
+) -> KernelResult<Option<Vec<ColumnFileDescriptor>>> {
+    getter
+        .get_struct_list(row_index, "columnFiles")?
+        .map(|elements| {
+            let mut visitor = ColumnFileVisitor::default();
+            elements.visit_with(&mut visitor)?;
+            Ok(visitor.files)
+        })
+        .transpose()
+}
+
 /// Number of leaf getters that make up a back reference (`manifest`, `pos`).
 #[cfg(feature = "adaptive-metadata-in-dev")]
 const BACK_REFERENCE_GETTER_COUNT: usize = 2;
@@ -122,11 +170,9 @@ impl AddVisitor {
         path: String,
         getters: &[&'a dyn GetData<'a>],
     ) -> KernelResult<Add> {
-        let expected_getters = if cfg!(feature = "adaptive-metadata-in-dev") {
-            17
-        } else {
-            15
-        };
+        let expected_getters = 15
+            + 2 * usize::from(cfg!(feature = "adaptive-metadata-in-dev"))
+            + 2 * usize::from(cfg!(feature = "column-updates-in-dev"));
         require!(
             getters.len() == expected_getters,
             KernelError::InternalError(format!(
@@ -167,6 +213,11 @@ impl AddVisitor {
             clustering_provider,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             back_reference,
+            #[cfg(feature = "column-updates-in-dev")]
+            column_files: visit_column_files(row_index, getters[expected_getters - 2])?,
+            #[cfg(feature = "column-updates-in-dev")]
+            file_commit_version: getters[expected_getters - 1]
+                .get_opt(row_index, "add.fileCommitVersion")?,
         })
     }
     pub(crate) fn names_and_types() -> (&'static [ColumnName], &'static [DataType]) {
@@ -206,11 +257,9 @@ impl RemoveVisitor {
         path: String,
         getters: &[&'a dyn GetData<'a>],
     ) -> KernelResult<Remove> {
-        let expected_getters = if cfg!(feature = "adaptive-metadata-in-dev") {
-            17
-        } else {
-            15
-        };
+        let expected_getters = 15
+            + 2 * usize::from(cfg!(feature = "adaptive-metadata-in-dev"))
+            + 2 * usize::from(cfg!(feature = "column-updates-in-dev"));
         require!(
             getters.len() == expected_getters,
             KernelError::InternalError(format!(
@@ -254,6 +303,11 @@ impl RemoveVisitor {
             default_row_commit_version,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             back_reference,
+            #[cfg(feature = "column-updates-in-dev")]
+            column_files: visit_column_files(row_index, getters[expected_getters - 2])?,
+            #[cfg(feature = "column-updates-in-dev")]
+            file_commit_version: getters[expected_getters - 1]
+                .get_opt(row_index, "remove.fileCommitVersion")?,
         })
     }
     pub(crate) fn names_and_types() -> (&'static [ColumnName], &'static [DataType]) {

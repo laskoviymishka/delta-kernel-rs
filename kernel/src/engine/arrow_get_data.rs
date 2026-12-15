@@ -157,6 +157,35 @@ fn get_list_item<'a>(
     Ok(Some(ListItem::new(values, list.row_offsets(row_index))))
 }
 
+#[cfg(feature = "column-updates-in-dev")]
+fn get_int_list_item(
+    list: &impl ListLikeArray,
+    row_index: usize,
+    field_name: &str,
+) -> KernelResult<Option<Vec<i32>>> {
+    let values = list
+        .list_values()
+        .as_primitive_opt::<Int32Type>()
+        .ok_or_else(|| {
+            KernelError::unexpected_column_type(format!(
+                "{field_name}: list values are not integers"
+            ))
+        })?;
+    if !list.is_valid(row_index) {
+        return Ok(None);
+    }
+    list.row_offsets(row_index)
+        .map(|index| {
+            require!(
+                values.is_valid(index),
+                KernelError::missing_data(format!("{field_name}: null integer list element"))
+            );
+            Ok(values.value(index))
+        })
+        .collect::<KernelResult<Vec<_>>>()
+        .map(Some)
+}
+
 /// Resolves the struct element type of a list-like array, erroring if the elements are not
 /// structs. A non-struct list is a type error for every row, even a null one.
 fn struct_elements<'a>(
@@ -204,6 +233,15 @@ impl<T: ListLikeArray> StructListAccessor for T {
 }
 
 impl<'a, OffsetSize: OffsetSizeTrait> GetData<'a> for GenericListArray<OffsetSize> {
+    #[cfg(feature = "column-updates-in-dev")]
+    fn get_int_list(
+        &'a self,
+        row_index: usize,
+        field_name: &str,
+    ) -> KernelResult<Option<Vec<i32>>> {
+        get_int_list_item(self, row_index, field_name)
+    }
+
     fn get_list(
         &'a self,
         row_index: usize,
@@ -221,6 +259,15 @@ impl<'a, OffsetSize: OffsetSizeTrait> GetData<'a> for GenericListArray<OffsetSiz
 }
 
 impl<'a, OffsetSize: OffsetSizeTrait> GetData<'a> for GenericListViewArray<OffsetSize> {
+    #[cfg(feature = "column-updates-in-dev")]
+    fn get_int_list(
+        &'a self,
+        row_index: usize,
+        field_name: &str,
+    ) -> KernelResult<Option<Vec<i32>>> {
+        get_int_list_item(self, row_index, field_name)
+    }
+
     fn get_list(
         &'a self,
         row_index: usize,
@@ -373,6 +420,65 @@ mod tests {
     };
     use crate::engine_data::GetData;
     use crate::unit_test_utils::assert_result_error_with_message;
+
+    #[cfg(feature = "column-updates-in-dev")]
+    #[rstest]
+    fn integer_lists_preserve_nulls_and_offsets(
+        #[values(false, true)] large: bool,
+        #[values(false, true)] view: bool,
+    ) {
+        // GIVEN: list flavors with null/empty rows, a null element and distinct sliced values.
+        let rows = vec![
+            Some(vec![Some(99)]),
+            None,
+            Some(vec![]),
+            Some(vec![Some(1), Some(i32::MAX)]),
+            Some(vec![None]),
+        ];
+        let list: Box<dyn for<'data> GetData<'data>> = match (large, view) {
+            (false, false) => Box::new(
+                GenericListArray::<i32>::from_iter_primitive::<Int32Type, _, _>(rows).slice(1, 4),
+            ),
+            (true, false) => Box::new(
+                GenericListArray::<i64>::from_iter_primitive::<Int32Type, _, _>(rows).slice(1, 4),
+            ),
+            (false, true) => Box::new(
+                GenericListViewArray::<i32>::from_iter_primitive::<Int32Type, _, _>(rows)
+                    .slice(1, 4),
+            ),
+            (true, true) => Box::new(
+                GenericListViewArray::<i64>::from_iter_primitive::<Int32Type, _, _>(rows)
+                    .slice(1, 4),
+            ),
+        };
+
+        // WHEN: materializing each sliced row through its integer-list getter.
+        let values: Vec<_> = (0..4).map(|row| list.get_int_list(row, "ids")).collect();
+
+        // THEN: null outer rows stay absent, but null integer elements are errors.
+        assert_eq!(values[0].as_ref().unwrap(), &None);
+        assert_eq!(values[1].as_ref().unwrap(), &Some(vec![]));
+        assert_eq!(values[2].as_ref().unwrap(), &Some(vec![1, i32::MAX]));
+        assert_result_error_with_message(
+            values.into_iter().last().unwrap(),
+            "null integer list element",
+        );
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    #[rstest]
+    #[case::null(0)]
+    #[case::non_null(1)]
+    fn integer_list_rejects_wrong_element_type(#[case] row: usize) {
+        let list = GenericListArray::<i32>::from_iter_primitive::<Int64Type, _, _>(vec![
+            None,
+            Some(vec![Some(1_i64)]),
+        ]);
+        assert_result_error_with_message(
+            list.get_int_list(row, "ids"),
+            "list values are not integers",
+        );
+    }
 
     // =========================================================================
     // Scalar type tests

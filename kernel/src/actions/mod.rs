@@ -49,6 +49,9 @@ pub mod set_transaction;
 
 mod schema_deserializer;
 
+#[cfg(all(test, feature = "column-updates-in-dev"))]
+mod column_file_tests;
+
 // see comment in ../lib.rs for the path module for why we include this way
 #[cfg(feature = "internal-api")]
 pub mod visitors;
@@ -1135,6 +1138,16 @@ pub(crate) struct Add {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
     pub(crate) back_reference: Option<BackReference>,
+
+    /// Column files replacing top-level fields of this logical file.
+    #[cfg(feature = "column-updates-in-dev")]
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    pub(crate) column_files: Option<Vec<ColumnFileDescriptor>>,
+
+    /// Commit version of the logical file, when supplied by the writer.
+    #[cfg(feature = "column-updates-in-dev")]
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    pub(crate) file_commit_version: Option<i64>,
 }
 
 fn deserialize_partition_values<'de, D>(
@@ -1249,6 +1262,10 @@ impl Add {
             clustering_provider,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             back_reference: None,
+            #[cfg(feature = "column-updates-in-dev")]
+            column_files: None,
+            #[cfg(feature = "column-updates-in-dev")]
+            file_commit_version: None,
         }
     }
 
@@ -1349,6 +1366,69 @@ pub(crate) struct Remove {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
     pub(crate) back_reference: Option<BackReference>,
+
+    /// Column files belonging to the removed logical file.
+    #[cfg(feature = "column-updates-in-dev")]
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    pub(crate) column_files: Option<Vec<ColumnFileDescriptor>>,
+
+    /// Commit version of the logical file, when supplied by the writer.
+    #[cfg(feature = "column-updates-in-dev")]
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    pub(crate) file_commit_version: Option<i64>,
+}
+
+/// A column file supplying the listed top-level column-mapping IDs of a logical file.
+#[cfg(feature = "column-updates-in-dev")]
+#[derive(Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, TryFromStructData, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+#[internal_api]
+pub(crate) struct ColumnFileDescriptor {
+    /// Top-level column-mapping IDs supplied by this file.
+    pub(crate) field_ids: Vec<i32>,
+    /// URI-encoded location of the column file.
+    pub(crate) location: String,
+    /// Size of the column file in bytes.
+    pub(crate) file_size_in_bytes: i64,
+}
+
+#[cfg(feature = "column-updates-in-dev")]
+impl ColumnFileDescriptor {
+    /// Checks nonempty, disjoint field ownership against the logical table schema.
+    /// The reserved row-commit-version ID is allowed without a logical schema field.
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn validate_all(files: &[Self], schema: &StructType) -> Result<()> {
+        let top_level_ids: std::collections::HashSet<_> = schema
+            .fields()
+            .filter_map(StructField::column_mapping_id)
+            .collect();
+        let mut owners = std::collections::HashSet::new();
+        for file in files {
+            require!(
+                !file.field_ids.is_empty(),
+                KernelError::invalid_struct_data("columnFiles: fieldIds must not be empty").into()
+            );
+            for &field_id in &file.field_ids {
+                require!(
+                    field_id == 2147483539 || top_level_ids.contains(&i64::from(field_id)),
+                    KernelError::invalid_struct_data(format!(
+                        "columnFiles: field id {field_id} is not a top-level column mapping id"
+                    ))
+                    .into()
+                );
+                require!(
+                    owners.insert(field_id),
+                    KernelError::invalid_struct_data(format!(
+                        "columnFiles: duplicate field id {field_id}"
+                    ))
+                    .into()
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, ToSchema)]
@@ -2766,6 +2846,7 @@ mod tests {
                 nullable "defaultRowCommitVersion": LONG,
                 nullable "clusteringProvider": STRING,
                 nullable "backReference": (BackReference::to_schema()),
+                ..(column_file_fields()),
             },
         };
         #[cfg(not(feature = "adaptive-metadata-in-dev"))]
@@ -2782,9 +2863,25 @@ mod tests {
                 nullable "baseRowId": LONG,
                 nullable "defaultRowCommitVersion": LONG,
                 nullable "clusteringProvider": STRING,
+                ..(column_file_fields()),
             },
         };
         assert_eq!(schema, expected);
+    }
+
+    fn column_file_fields() -> Vec<StructField> {
+        #[cfg(feature = "column-updates-in-dev")]
+        {
+            vec![
+                StructField::nullable(
+                    "columnFiles",
+                    crate::schema::ArrayType::new(ColumnFileDescriptor::to_schema(), false),
+                ),
+                StructField::nullable("fileCommitVersion", DataType::LONG),
+            ]
+        }
+        #[cfg(not(feature = "column-updates-in-dev"))]
+        Vec::new()
     }
 
     fn tags_field() -> StructField {
@@ -2834,6 +2931,7 @@ mod tests {
                 nullable "baseRowId": LONG,
                 nullable "defaultRowCommitVersion": LONG,
                 nullable "backReference": (BackReference::to_schema()),
+                ..(column_file_fields()),
             },
         };
         #[cfg(not(feature = "adaptive-metadata-in-dev"))]
@@ -2850,6 +2948,7 @@ mod tests {
                 (deletion_vector_field()),
                 nullable "baseRowId": LONG,
                 nullable "defaultRowCommitVersion": LONG,
+                ..(column_file_fields()),
             },
         };
         assert_eq!(schema, expected);

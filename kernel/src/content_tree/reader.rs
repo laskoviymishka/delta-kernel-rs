@@ -1565,6 +1565,10 @@ mod tests {
                 Scalar::Long(commit_version),
                 null_of("clusteringProvider"),
                 null_of("backReference"),
+                #[cfg(feature = "column-updates-in-dev")]
+                null_of("columnFiles"),
+                #[cfg(feature = "column-updates-in-dev")]
+                null_of("fileCommitVersion"),
             ],
         )
         .unwrap()

@@ -93,6 +93,8 @@ pub(super) fn build_remove_action_projection(
                 }
                 #[cfg(feature = "adaptive-metadata-in-dev")]
                 "backReference" => null_lit(field.data_type().clone()),
+                #[cfg(feature = "column-updates-in-dev")]
+                "columnFiles" | "fileCommitVersion" => null_lit(field.data_type().clone()),
                 name => Expression::column([name]),
             }),
     )

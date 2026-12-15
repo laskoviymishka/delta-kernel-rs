@@ -249,9 +249,18 @@ impl<'a> StructList<'a> {
     /// element. The visitor's columns resolve against the element struct's schema, not the outer
     /// row's. Errors if any element struct in this row is null.
     pub fn visit_with(&self, visitor: &mut dyn RowVisitor) -> KernelResult<()> {
-        let column_names = visitor.selected_column_names_and_types().0;
-        self.list
-            .visit_elems_of_row(self.row_index, column_names, visitor)
+        #[cfg(feature = "column-updates-in-dev")]
+        {
+            let column_names = visitor.selected_column_names_and_types().0.to_vec();
+            self.list
+                .visit_elems_of_row(self.row_index, &column_names, visitor)
+        }
+        #[cfg(not(feature = "column-updates-in-dev"))]
+        {
+            let column_names = visitor.selected_column_names_and_types().0;
+            self.list
+                .visit_elems_of_row(self.row_index, column_names, visitor)
+        }
     }
 }
 
@@ -274,6 +283,18 @@ macro_rules! impl_default_get {
 ///
 /// All methods return `Ok(None)` when the row's value is null.
 pub trait GetData<'a> {
+    /// Materializes an integer list, rejecting null elements. Returns None for a null list.
+    #[cfg(feature = "column-updates-in-dev")]
+    fn get_int_list(
+        &'a self,
+        _row_index: usize,
+        field_name: &str,
+    ) -> KernelResult<Option<Vec<i32>>> {
+        Err(KernelError::unexpected_column_type(format!(
+            "{field_name} is not an integer list"
+        )))
+    }
+
     impl_default_get!(
         (get_bool, bool),
         (get_byte, i8),
@@ -304,6 +325,15 @@ macro_rules! impl_null_get {
 }
 
 impl<'a> GetData<'a> for () {
+    #[cfg(feature = "column-updates-in-dev")]
+    fn get_int_list(
+        &'a self,
+        _row_index: usize,
+        _field_name: &str,
+    ) -> KernelResult<Option<Vec<i32>>> {
+        Ok(None)
+    }
+
     impl_null_get!(
         (get_bool, bool),
         (get_byte, i8),
@@ -503,7 +533,12 @@ pub trait RowVisitor {
     /// one getter for each selected field, in the requested order. The column names are used by
     /// [`RowVisitor::visit_rows_of`] to select fields from a "typical" `EngineData`; callers whose
     /// engine data has different column names can manually invoke [`EngineData::visit_rows`].
+    #[cfg(not(feature = "column-updates-in-dev"))]
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]);
+
+    /// The selected leaf columns and types, which may borrow the visitor's schema.
+    #[cfg(feature = "column-updates-in-dev")]
+    fn selected_column_names_and_types(&self) -> (&[ColumnName], &[DataType]);
 
     /// Have the visitor visit the data. This will be called on a visitor passed to
     /// [`EngineData::visit_rows`]. For each leaf in the schema that was passed to `extract` a
@@ -520,6 +555,12 @@ pub trait RowVisitor {
     where
         Self: Sized,
     {
+        #[cfg(feature = "column-updates-in-dev")]
+        {
+            let columns = self.selected_column_names_and_types().0.to_vec();
+            data.visit_rows(&columns, self)
+        }
+        #[cfg(not(feature = "column-updates-in-dev"))]
         data.visit_rows(self.selected_column_names_and_types().0, self)
     }
 }

@@ -6,8 +6,8 @@ use url::Url;
 
 use super::visitors::{AddVisitor, RemoveVisitor};
 use super::{
-    ADD_NAME, Add, ColumnFileDescriptor, LOG_ADD_SCHEMA, REMOVE_NAME, Remove,
-    get_all_actions_schema,
+    ADD_NAME, Add, ColumnFileDescriptor, LOG_ADD_SCHEMA, REMOVE_NAME, ROW_COMMIT_VERSION_FIELD_ID,
+    Remove, get_all_actions_schema,
 };
 use crate::arrow::array::StringArray;
 use crate::engine::arrow_data::ArrowEngineData;
@@ -26,11 +26,12 @@ use crate::{Engine as _, FileMeta, JsonHandler as _, KernelError, Result, RowVis
 #[case::null(Some(serde_json::Value::Null))]
 #[case::empty(Some(json!([])))]
 #[case::single(Some(json!([
-    {"fieldIds":[7,8,2147483539],"location":"column-1.parquet","fileSizeInBytes":123}
+    {"fieldIds":[7,8,ROW_COMMIT_VERSION_FIELD_ID],
+        "location":"column-1.parquet","fileSizeInBytes":123}
 ])))]
 #[case::multiple(Some(json!([
     {"fieldIds":[8],"location":"column-1.parquet","fileSizeInBytes":123},
-    {"fieldIds":[7,2147483539],"location":"column-2.parquet","fileSizeInBytes":456}
+    {"fieldIds":[7,ROW_COMMIT_VERSION_FIELD_ID],"location":"column-2.parquet","fileSizeInBytes":456}
 ])))]
 #[case::encoded_location(Some(json!([
     {"fieldIds":[1],"location":"columns/a%20b.parquet","fileSizeInBytes":789}
@@ -180,11 +181,11 @@ fn column_file_required_fields(#[case] descriptor: serde_json::Value, #[case] er
 #[case::overlap(vec![vec![1],vec![1]], Some("duplicate field id 1"))]
 #[case::nested(vec![vec![2]], Some("not a top-level column mapping id"))]
 #[case::unknown(vec![vec![99]], Some("not a top-level column mapping id"))]
-#[case::reserved_overlap(vec![vec![2147483539],vec![2147483539]],
+#[case::reserved_overlap(vec![vec![ROW_COMMIT_VERSION_FIELD_ID],vec![ROW_COMMIT_VERSION_FIELD_ID]],
     Some("duplicate field id 2147483539"))]
 #[case::no_files(vec![], None)]
 #[case::no_reserved(vec![vec![1,3]], None)]
-#[case::reserved(vec![vec![1,3],vec![2147483539]], None)]
+#[case::reserved(vec![vec![1,3],vec![ROW_COMMIT_VERSION_FIELD_ID]], None)]
 fn column_file_validation(#[case] ids: Vec<Vec<i32>>, #[case] error: Option<&str>) {
     // GIVEN: top-level struct/array owners and a nested field with its own mapping ID.
     let field = |name, data_type, id| {

@@ -448,6 +448,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         }
         #[cfg(feature = "column-updates-in-dev")]
         {
+            // TODO(#4490): preserve column-file metadata when ECU writes are supported.
             add_patch = add_patch
                 .append(null_lit(ArrayType::new(
                     ColumnFileDescriptor::to_schema(),

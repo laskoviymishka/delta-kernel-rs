@@ -249,18 +249,19 @@ impl<'a> StructList<'a> {
     /// element. The visitor's columns resolve against the element struct's schema, not the outer
     /// row's. Errors if any element struct in this row is null.
     pub fn visit_with(&self, visitor: &mut dyn RowVisitor) -> KernelResult<()> {
-        #[cfg(feature = "column-updates-in-dev")]
-        {
-            let column_names = visitor.selected_column_names_and_types().0.to_vec();
-            self.list
-                .visit_elems_of_row(self.row_index, &column_names, visitor)
-        }
-        #[cfg(not(feature = "column-updates-in-dev"))]
-        {
-            let column_names = visitor.selected_column_names_and_types().0;
-            self.list
-                .visit_elems_of_row(self.row_index, column_names, visitor)
-        }
+        let column_names = visitor.selected_column_names_and_types().0;
+        self.list
+            .visit_elems_of_row(self.row_index, column_names, visitor)
+    }
+
+    #[cfg(all(feature = "column-updates-in-dev", feature = "declarative-plans"))]
+    pub(crate) fn visit_with_columns(
+        &self,
+        column_names: &[ColumnName],
+        visitor: &mut dyn RowVisitor,
+    ) -> KernelResult<()> {
+        self.list
+            .visit_elems_of_row(self.row_index, column_names, visitor)
     }
 }
 
@@ -533,12 +534,7 @@ pub trait RowVisitor {
     /// one getter for each selected field, in the requested order. The column names are used by
     /// [`RowVisitor::visit_rows_of`] to select fields from a "typical" `EngineData`; callers whose
     /// engine data has different column names can manually invoke [`EngineData::visit_rows`].
-    #[cfg(not(feature = "column-updates-in-dev"))]
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]);
-
-    /// The selected leaf columns and types, which may borrow the visitor's schema.
-    #[cfg(feature = "column-updates-in-dev")]
-    fn selected_column_names_and_types(&self) -> (&[ColumnName], &[DataType]);
 
     /// Have the visitor visit the data. This will be called on a visitor passed to
     /// [`EngineData::visit_rows`]. For each leaf in the schema that was passed to `extract` a
@@ -555,12 +551,6 @@ pub trait RowVisitor {
     where
         Self: Sized,
     {
-        #[cfg(feature = "column-updates-in-dev")]
-        {
-            let columns = self.selected_column_names_and_types().0.to_vec();
-            data.visit_rows(&columns, self)
-        }
-        #[cfg(not(feature = "column-updates-in-dev"))]
         data.visit_rows(self.selected_column_names_and_types().0, self)
     }
 }
@@ -730,6 +720,20 @@ mod tests {
         DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
     };
     use crate::engine::arrow_data::ArrowEngineData;
+
+    #[test]
+    fn row_visitor_selection_outlives_visitor() {
+        // GIVEN: a visitor selected through the public trait interface.
+        let visitor: Box<dyn RowVisitor> =
+            Box::new(crate::actions::visitors::AddVisitor::default());
+        // WHEN: retaining its selection after dropping the visitor.
+        let (names, types): (&'static [ColumnName], &'static [DataType]) =
+            visitor.selected_column_names_and_types();
+        drop(visitor);
+        // THEN: the selection remains usable with or without experimental features.
+        assert!(!names.is_empty());
+        assert_eq!(names.len(), types.len());
+    }
 
     fn get_engine_data(rows: usize) -> Box<dyn EngineData> {
         let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(

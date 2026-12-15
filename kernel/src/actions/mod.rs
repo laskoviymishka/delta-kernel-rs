@@ -42,6 +42,8 @@ const SCHEMA_RECURSION_LIMIT: usize = 1000;
 const SERDE_JSON_RECURSION_LIMIT_ERROR_PREFIX: &str = "recursion limit exceeded";
 const UNKNOWN_OPERATION: &str = "UNKNOWN";
 pub(crate) const ROW_TRACKING_PRESERVED_TAG: &str = "delta.rowTracking.preserved";
+#[cfg(feature = "column-updates-in-dev")]
+pub(crate) const ROW_COMMIT_VERSION_FIELD_ID: i32 = 2147483539;
 
 pub mod deletion_vector;
 pub mod deletion_vector_writer;
@@ -1412,7 +1414,8 @@ impl ColumnFileDescriptor {
             );
             for &field_id in &file.field_ids {
                 require!(
-                    field_id == 2147483539 || top_level_ids.contains(&i64::from(field_id)),
+                    field_id == ROW_COMMIT_VERSION_FIELD_ID
+                        || top_level_ids.contains(&i64::from(field_id)),
                     KernelError::invalid_struct_data(format!(
                         "columnFiles: field id {field_id} is not a top-level column mapping id"
                     ))

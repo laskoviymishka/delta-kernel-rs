@@ -470,14 +470,15 @@ mod tests {
     #[case::null(0)]
     #[case::non_null(1)]
     fn integer_list_rejects_wrong_element_type(#[case] row: usize) {
+        // GIVEN: a long-valued list with null and populated rows.
         let list = GenericListArray::<i32>::from_iter_primitive::<Int64Type, _, _>(vec![
             None,
             Some(vec![Some(1_i64)]),
         ]);
-        assert_result_error_with_message(
-            list.get_int_list(row, "ids"),
-            "list values are not integers",
-        );
+        // WHEN: requesting integer values from either row.
+        let result = list.get_int_list(row, "ids");
+        // THEN: the element type is rejected even for a null row.
+        assert_result_error_with_message(result, "list values are not integers");
     }
 
     // =========================================================================

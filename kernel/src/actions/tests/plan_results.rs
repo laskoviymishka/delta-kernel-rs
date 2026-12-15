@@ -40,7 +40,7 @@ fn add(detailed: bool) -> Add {
         #[cfg(feature = "column-updates-in-dev")]
         column_files: detailed.then(|| {
             vec![crate::actions::ColumnFileDescriptor {
-                field_ids: vec![1, 2147483539],
+                field_ids: vec![1, crate::actions::ROW_COMMIT_VERSION_FIELD_ID],
                 location: "columns.parquet".to_owned(),
                 file_size_in_bytes: 789,
             }]

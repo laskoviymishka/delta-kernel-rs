@@ -100,7 +100,6 @@ pub(crate) struct FileActionInfo {
 /// unique logical file identity is processed only once. Performing
 /// deduplication at the visitor level avoids having to load all actions into memory at once,
 /// significantly reducing memory usage for large Delta tables with extensive history.
-///
 pub(crate) struct FileActionDeduplicator<'seen> {
     /// Logical file identities seen across log batches.
     seen_file_keys: &'seen mut HashSet<FileActionKey>,
@@ -171,10 +170,7 @@ impl<'seen> FileActionDeduplicator<'seen> {
             );
             true
         } else {
-            trace!(
-                "Including {:?} in scan, is log {}",
-                key, self.is_log_batch
-            );
+            trace!("Including {:?} in scan, is log {}", key, self.is_log_batch);
             if self.is_log_batch {
                 // Remember file actions from this batch so we can ignore duplicates as we process
                 // batches from older commit and/or checkpoint files. We don't track checkpoint

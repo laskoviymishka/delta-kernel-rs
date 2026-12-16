@@ -81,8 +81,7 @@ pub(crate) struct ScanPartitionValuesOptions {
 ///   catches remaining files the columnar pass cannot prune (e.g. null partition values where
 ///   null-safety conservatively keeps them).
 /// - Action Deduplication: Leverages the [`FileActionDeduplicator`] to ensure that for each unique
-///   logical file identity, only the latest valid Add action
-///   is processed.
+///   logical file identity, only the latest valid Add action is processed.
 /// - Parse-error fallback: If transformation and data skipping return [`KernelError::ParseError`],
 ///   deduplicates the raw batch first, then retries transformation and data skipping on the
 ///   surviving actions.

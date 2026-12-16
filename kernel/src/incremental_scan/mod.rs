@@ -575,7 +575,8 @@ impl std::fmt::Debug for IncrementalListing {
 /// the delta layer and use the union `removes U duplicate_adds` as the remove-mask
 /// against the base. Both sets are required: `removes` masks files that left the table;
 /// `duplicate_adds` masks the stale base entry of each file the range re-added with new
-/// metadata. Matching against the full key keeps distinct DV and column-file-set revisions separate.
+/// metadata. Matching against the full key keeps distinct DV and column-file-set revisions
+/// separate.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct IncrementalScanSummaryAgainstBase {

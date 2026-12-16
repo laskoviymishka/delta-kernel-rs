@@ -146,13 +146,9 @@ impl ActionSet {
     ) -> KernelResult<(StructField, Expr)> {
         #[cfg(feature = "column-updates-in-dev")]
         if self.live_adds
-            && _protocol
-                .reader_features()
+            && ["columnUpdates-preview", "columnUpdates"]
                 .into_iter()
-                .flatten()
-                .any(|feature| {
-                    matches!(feature.as_ref(), "columnUpdates-preview" | "columnUpdates")
-                })
+                .any(|name| _protocol.has_table_feature(&name.to_string().into()))
         {
             // TODO(#4490): Extract the owning column file location in the portable key expression.
             return Err(crate::KernelError::unsupported(

@@ -819,6 +819,9 @@ pub(crate) fn get_scan_metadata_transform_expr() -> ExpressionRef {
                 column_expr_ref!("fileConstantValues.baseRowId"),
                 column_expr_ref!("fileConstantValues.defaultRowCommitVersion"),
                 column_expr_ref!("fileConstantValues.clusteringProvider"),
+                // TODO(#4490): Preserve columnFiles when scan metadata can carry ECU files.
+                #[cfg(feature = "column-updates-in-dev")]
+                Arc::new(null_lit(crate::log_replay::COLUMN_FILES_TYPE.clone())),
             ]),
         )]))
     });

@@ -359,6 +359,8 @@ impl GetterColumn {
 
 #[allow(unused)]
 impl ActionReconciliationVisitor<'_> {
+    const NUM_GETTERS: usize = 16 + 2 * cfg!(feature = "column-updates-in-dev") as usize;
+
     // Projected columns in the same order as `selected_column_names_and_types()`.
     // DV columns are defined individually for completeness, even when accessed via a start index.
     const ADD_PATH: GetterColumn = GetterColumn::new(0, "add.path");
@@ -707,7 +709,7 @@ impl RowVisitor for ActionReconciliationVisitor<'_> {
 
     fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
         require!(
-            getters.len() == 16 + 2 * usize::from(cfg!(feature = "column-updates-in-dev")),
+            getters.len() == Self::NUM_GETTERS,
             KernelError::InternalError(format!(
                 "Wrong number of visitor getters for ActionReconciliationVisitor: {}",
                 getters.len()
@@ -1382,6 +1384,15 @@ mod tests {
         }
 
         impl<'a> GetData<'a> for MockErrorGetData {
+            #[cfg(feature = "column-updates-in-dev")]
+            fn get_struct_list(
+                &'a self,
+                _: usize,
+                _: &str,
+            ) -> KernelResult<Option<crate::engine_data::StructList<'a>>> {
+                Ok(None)
+            }
+
             fn get_str(&'a self, _: usize, field_name: &str) -> KernelResult<Option<&'a str>> {
                 if field_name == self.error_on_field && self.error_type == "str" {
                     Err(KernelError::UnexpectedColumnType(format!(
@@ -1457,13 +1468,13 @@ mod tests {
         )
     }
 
-    /// Helper function to create 14 getters with one specific error getter at the given index
+    /// Creates the projected getters with a specific error getter at the given index.
     fn create_getters_with_error_at_index(
         error_index: usize,
         error_field: &'static str,
         error_type: &'static str,
     ) -> Vec<MockErrorGetData> {
-        (0..16)
+        (0..ActionReconciliationVisitor::NUM_GETTERS)
             .map(|i| {
                 if i == error_index {
                     MockErrorGetData::new(error_field, error_type)
@@ -1483,7 +1494,7 @@ mod tests {
         let mut visitor =
             create_test_visitor(&mut seen_file_keys, &mut seen_txns, &mut seen_domains, None);
         let getter = MockErrorGetData::default();
-        let getters = vec![&getter as &dyn GetData<'_>; 5]; // Wrong count (should be 15)!
+        let getters = vec![&getter as &dyn GetData<'_>; 5]; // Wrong count.
         let result = visitor.visit(1, &getters);
         assert!(result.is_err());
         assert!(
@@ -1552,6 +1563,7 @@ mod tests {
         getters.push(&error_mock);
         getters.push(&domain_default); // domainMetadata.domain
         getters.push(&domain_removed_default); // domainMetadata.removed
+        getters.resize(ActionReconciliationVisitor::NUM_GETTERS, &domain_default);
         let result = visitor.visit(1, &getters);
         assert!(result.is_err());
         let err_str = result.unwrap_err().to_string();
@@ -1569,7 +1581,7 @@ mod tests {
         let error_mock = FlexibleMock {
             error_field: "deletionTimestamp",
         };
-        let defaults2 = (0..9)
+        let defaults2 = (0..ActionReconciliationVisitor::NUM_GETTERS - 7)
             .map(|_| MockErrorGetData::default())
             .collect::<Vec<_>>();
         let mut getters: Vec<&dyn GetData<'_>> =

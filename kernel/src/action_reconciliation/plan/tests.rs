@@ -119,6 +119,7 @@ async fn replay_selects_latest_action_without_retention(
         .flatten();
     let mut planner = MetadataPlanner::new(
         snapshot.log_segment(),
+        snapshot.table_configuration().protocol(),
         actions,
         !snapshot.has_adaptive_metadata(),
     )
@@ -301,7 +302,8 @@ fn report_retains_selected_inputs(
     } else {
         ActionSet::live_adds()
     };
-    let mut planner = MetadataPlanner::new(&segment, actions, compaction)
+    let protocol = MockProtocolBuilder::new().build();
+    let mut planner = MetadataPlanner::new(&segment, &protocol, actions, compaction)
         .with_stats_filter(fail.then(|| col!("missing").eq(lit(0))));
     let result = if base == ReplayBase::Crc {
         let _ = planner.crc_adds(3, vec![]).unwrap();

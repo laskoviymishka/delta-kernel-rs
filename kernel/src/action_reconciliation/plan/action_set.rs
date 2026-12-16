@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use crate::KernelResult;
 use crate::actions::{
     ADD_NAME, DOMAIN_METADATA_NAME, METADATA_NAME, PROTOCOL_NAME, REMOVE_NAME,
-    SET_TRANSACTION_NAME, action_presence_leaf, get_all_actions_schema,
+    SET_TRANSACTION_NAME, Protocol, action_presence_leaf, get_all_actions_schema,
 };
 use crate::expressions::{
     ColumnName, Expression as Expr, Predicate, col, column_name, joined_column_expr,
@@ -139,7 +139,22 @@ impl ActionSet {
 
     /// Builds action identities using the fields read from a replay source.
     /// File, transaction, and domain lanes use identities; singleton lanes use presence flags.
-    pub(crate) fn key(self, source: ActionSource) -> KernelResult<(StructField, Expr)> {
+    pub(crate) fn key(
+        self,
+        source: ActionSource,
+        _protocol: &Protocol,
+    ) -> KernelResult<(StructField, Expr)> {
+        #[cfg(feature = "column-updates-in-dev")]
+        if self.live_adds
+            && _protocol.reader_features().into_iter().flatten().any(|feature| {
+                matches!(feature.as_ref(), "columnUpdates-preview" | "columnUpdates")
+            })
+        {
+            // TODO(#4490): Extract the owning column file location in the portable key expression.
+            return Err(crate::KernelError::unsupported(
+                "Declarative file action replay does not support columnFiles",
+            ));
+        }
         let actions = self;
         let mut lanes = vec![];
         if actions.live_adds {

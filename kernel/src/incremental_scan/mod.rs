@@ -654,9 +654,9 @@ fn process_batch(
         REMOVE_DV_START_INDEX,
         dv_normalization_root,
         #[cfg(feature = "column-updates-in-dev")]
-        9,
+        ADD_COLUMN_FILES_INDEX,
         #[cfg(feature = "column-updates-in-dev")]
-        10,
+        REMOVE_COLUMN_FILES_INDEX,
     );
     let mut visitor = IncrementalDedupVisitor {
         deduplicator,
@@ -683,7 +683,11 @@ const ADD_SIZE_INDEX: usize = 1;
 const ADD_DV_START_INDEX: usize = 2; // .storageType, .pathOrInlineDv, .offset
 const REMOVE_PATH_INDEX: usize = 5;
 const REMOVE_DV_START_INDEX: usize = 6; // .storageType, .pathOrInlineDv, .offset
-const NUM_GETTERS: usize = 9 + 2 * cfg!(feature = "column-updates-in-dev") as usize;
+const ADD_COLUMN_FILES_INDEX: usize = REMOVE_DV_START_INDEX + 3;
+#[cfg(feature = "column-updates-in-dev")]
+const REMOVE_COLUMN_FILES_INDEX: usize = ADD_COLUMN_FILES_INDEX + 1;
+const NUM_GETTERS: usize =
+    ADD_COLUMN_FILES_INDEX + 2 * cfg!(feature = "column-updates-in-dev") as usize;
 
 // We share `FileActionDeduplicator` with the scan path but not `AddRemoveDedupVisitor`:
 // that visitor is wired to scan-only state (`StateInfo`, `ScanMetrics`, per-row transform

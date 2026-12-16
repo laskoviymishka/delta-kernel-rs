@@ -359,7 +359,8 @@ impl GetterColumn {
 
 #[allow(unused)]
 impl ActionReconciliationVisitor<'_> {
-    const NUM_GETTERS: usize = 16 + 2 * cfg!(feature = "column-updates-in-dev") as usize;
+    const NUM_GETTERS: usize =
+        Self::ADD_COLUMN_FILES_INDEX + 2 * cfg!(feature = "column-updates-in-dev") as usize;
 
     // Projected columns in the same order as `selected_column_names_and_types()`.
     // DV columns are defined individually for completeness, even when accessed via a start index.
@@ -385,6 +386,9 @@ impl ActionReconciliationVisitor<'_> {
     const TXN_LAST_UPDATED: GetterColumn = GetterColumn::new(13, "txn.lastUpdated");
     const DOMAIN_METADATA_DOMAIN: GetterColumn = GetterColumn::new(14, "domainMetadata.domain");
     const DOMAIN_METADATA_REMOVED: GetterColumn = GetterColumn::new(15, "domainMetadata.removed");
+    const ADD_COLUMN_FILES_INDEX: usize = Self::DOMAIN_METADATA_REMOVED.index + 1;
+    #[cfg(feature = "column-updates-in-dev")]
+    const REMOVE_COLUMN_FILES_INDEX: usize = Self::ADD_COLUMN_FILES_INDEX + 1;
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new<'seen>(
@@ -410,9 +414,9 @@ impl ActionReconciliationVisitor<'_> {
                 Self::REMOVE_DV_STORAGE_TYPE.index,
                 dv_normalization_root,
                 #[cfg(feature = "column-updates-in-dev")]
-                16,
+                Self::ADD_COLUMN_FILES_INDEX,
                 #[cfg(feature = "column-updates-in-dev")]
-                17,
+                Self::REMOVE_COLUMN_FILES_INDEX,
             ),
             selection_vector,
             actions_count: 0,
@@ -738,6 +742,38 @@ mod tests {
     fn create_batch(json_strings: Vec<&str>) -> KernelResult<ActionsBatch> {
         let actions = parse_json_batch(StringArray::from(json_strings));
         Ok(ActionsBatch::new(actions, true))
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    #[rstest::rstest]
+    fn column_file_identity_cancels_replaced_reconciled_add(
+        #[values(false, true)] checkpoint: bool,
+        #[values(false, true)] add_first: bool,
+        #[values(false, true)] with_dv: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: cf2 replaces cf1, whose original add is in an older commit or checkpoint.
+        let mut replacement = [("remove", Some("cf1")), ("add", Some("cf2"))];
+        if add_first {
+            replacement.reverse();
+        }
+        let original = [("add", Some("cf1"))];
+        let mut processor = ActionReconciliationProcessor::new(0, None, None);
+
+        // WHEN: reconciliation processes the replacement before the original add.
+        let mut live_set_ids = Vec::new();
+        for (rows, is_log_batch) in [(&replacement[..], true), (&original[..], !checkpoint)] {
+            let batch = crate::unit_test_utils::column_update_batch(rows, false, with_dv);
+            let result = processor.process_actions_batch(ActionsBatch::new(batch, is_log_batch))?;
+            for ((kind, set_id), keep) in rows.iter().zip(result.filtered_data.selection_vector()) {
+                if *keep && *kind == "add" {
+                    live_set_ids.push(*set_id);
+                }
+            }
+        }
+
+        // THEN: only the cf2 identity survives, never the stale cf1 add.
+        assert_eq!(live_set_ids, vec![Some("cf2")]);
+        Ok(())
     }
 
     #[cfg(feature = "column-updates-in-dev")]

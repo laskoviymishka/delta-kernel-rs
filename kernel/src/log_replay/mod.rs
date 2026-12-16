@@ -260,16 +260,24 @@ impl<'seen> FileActionDeduplicator<'seen> {
     }
 
     #[cfg(feature = "column-updates-in-dev")]
-    fn extract_column_file_set_id<'a>(
+    pub(crate) fn extract_column_file_set_id<'a>(
         &self,
         row_index: usize,
         getter: &'a dyn GetData<'a>,
     ) -> KernelResult<Option<String>> {
-        Ok(visit_column_files(row_index, getter)?
+        let files = visit_column_files(row_index, getter)?.unwrap_or_default();
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let mut owners = files
             .into_iter()
-            .flatten()
-            .find(|file| file.field_ids.contains(&ROW_COMMIT_VERSION_FIELD_ID))
-            .map(|file| file.location))
+            .filter(|file| file.field_ids.contains(&ROW_COMMIT_VERSION_FIELD_ID));
+        match (owners.next(), owners.next()) {
+            (Some(owner), None) => Ok(Some(owner.location)),
+            _ => Err(crate::KernelError::invalid_struct_data(
+                "columnFiles must have exactly one descriptor owning field id 2147483539",
+            )),
+        }
     }
 
     /// Extracts the deletion vector unique ID if it exists.

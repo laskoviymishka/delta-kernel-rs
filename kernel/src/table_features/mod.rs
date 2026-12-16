@@ -219,6 +219,14 @@ pub(crate) enum TableFeature {
     #[strum(serialize = "adaptiveMetadata-dev")]
     #[serde(rename = "adaptiveMetadata-dev")]
     AdaptiveMetadataDev,
+    /// Column updates store replacement column values in files aligned with the base file's rows.
+    ///
+    /// TODO(#4490): gated by `column-updates-in-dev` until column updates reads are supported.
+    #[strum(serialize = "columnUpdates-preview")]
+    #[serde(rename = "columnUpdates-preview")]
+    ColumnUpdatesPreview,
+    /// Released name of [`Self::ColumnUpdatesPreview`]. Only snapshot loading is supported.
+    ColumnUpdates,
     /// Geospatial type support (geometry and geography columns)
     #[strum(serialize = "geospatial")]
     #[serde(rename = "geospatial")]
@@ -955,6 +963,33 @@ static ADAPTIVE_METADATA_INFO: FeatureInfo = adaptive_metadata_info(
     KernelSupport::SnapshotLoadOnly,
 );
 
+static COLUMN_UPDATES_REQUIREMENTS: [FeatureRequirement; 3] = [
+    FeatureRequirement::Enabled(TableFeature::ColumnMapping),
+    FeatureRequirement::Enabled(TableFeature::RowTracking),
+    FeatureRequirement::Supported(TableFeature::DeletionVectors),
+];
+
+static COLUMN_UPDATES_PREVIEW_INFO: FeatureInfo = FeatureInfo {
+    feature_type: FeatureType::ReaderWriter,
+    min_legacy_version: None,
+    feature_requirements: &COLUMN_UPDATES_REQUIREMENTS,
+    #[cfg(feature = "column-updates-in-dev")]
+    kernel_support: KernelSupport::Custom(|_, _, operation| {
+        snapshot_load_only(&TableFeature::ColumnUpdatesPreview, operation)
+    }),
+    #[cfg(not(feature = "column-updates-in-dev"))]
+    kernel_support: KernelSupport::SnapshotLoadOnly,
+    enablement_check: EnablementCheck::AlwaysIfSupported,
+};
+
+static COLUMN_UPDATES_INFO: FeatureInfo = FeatureInfo {
+    feature_type: FeatureType::ReaderWriter,
+    min_legacy_version: None,
+    feature_requirements: &COLUMN_UPDATES_REQUIREMENTS,
+    kernel_support: KernelSupport::SnapshotLoadOnly,
+    enablement_check: EnablementCheck::AlwaysIfSupported,
+};
+
 // TODO(#2949): drop the `geo-type-in-dev` gate once full geospatial support ships.
 static GEOSPATIAL_TYPE_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
@@ -1004,6 +1039,8 @@ impl TableFeature {
             | TableFeature::AdaptiveMetadataPreview
             | TableFeature::AdaptiveMetadata
             | TableFeature::AdaptiveMetadataDev
+            | TableFeature::ColumnUpdatesPreview
+            | TableFeature::ColumnUpdates
             | TableFeature::GeospatialType => FeatureType::ReaderWriter,
             TableFeature::AppendOnly
             | TableFeature::DomainMetadata
@@ -1042,9 +1079,10 @@ impl TableFeature {
         matches!(&self.info().min_legacy_version, Some(v) if writer_version >= v.writer)
     }
 
-    /// Whether this feature's support is [`KernelSupport::SnapshotLoadOnly`].
+    /// Whether only snapshot loading is supported, including operation-specific support guards.
     pub(crate) fn is_load_only(&self) -> bool {
         matches!(self.info().kernel_support, KernelSupport::SnapshotLoadOnly)
+            || self == &TableFeature::ColumnUpdatesPreview
     }
 
     /// Returns rich metadata about this table feature including protocol version requirements,
@@ -1090,6 +1128,8 @@ impl TableFeature {
             TableFeature::FileType => &FILE_TYPE_INFO,
             TableFeature::FileTypePreview => &FILE_TYPE_PREVIEW_INFO,
             TableFeature::AdaptiveMetadataPreview => &ADAPTIVE_METADATA_PREVIEW_INFO,
+            TableFeature::ColumnUpdatesPreview => &COLUMN_UPDATES_PREVIEW_INFO,
+            TableFeature::ColumnUpdates => &COLUMN_UPDATES_INFO,
             TableFeature::AdaptiveMetadata | TableFeature::AdaptiveMetadataDev => {
                 &ADAPTIVE_METADATA_INFO
             }
@@ -1269,6 +1309,9 @@ pub(crate) fn ensure_table_can_be_read(protocol: &Protocol) -> KernelResult<()> 
                     "Feature '{feature}' is not supported by kernel",
                 )));
             }
+            KernelSupport::Custom(_) if feature.is_load_only() => {
+                snapshot_load_only(&feature, Operation::Scan)?;
+            }
             KernelSupport::Custom(_) => {}
             KernelSupport::SnapshotLoadOnly => snapshot_load_only(&feature, Operation::Scan)?,
         }
@@ -1352,6 +1395,20 @@ mod tests {
         ExpectRead::Unsupported
     )]
     #[case::legacy_reader_v1(Protocol::try_new_legacy(1, 1).unwrap(), ExpectRead::Ok)]
+    #[case::column_updates_preview(
+        Protocol::try_new_modern(
+            [TableFeature::ColumnUpdatesPreview],
+            [TableFeature::ColumnUpdatesPreview],
+        ).unwrap(),
+        ExpectRead::Unsupported
+    )]
+    #[case::column_updates(
+        Protocol::try_new_modern(
+            [TableFeature::ColumnUpdates],
+            [TableFeature::ColumnUpdates],
+        ).unwrap(),
+        ExpectRead::Unsupported
+    )]
     #[case::legacy_reader_v2(Protocol::try_new_legacy(2, 5).unwrap(), ExpectRead::Ok)]
     #[case::v3_empty_reader_features(
         Protocol::new_unchecked(3, 7, Some(vec![]), Some(vec![])),
@@ -1510,6 +1567,8 @@ mod tests {
                 TableFeature::AdaptiveMetadataPreview => "adaptiveMetadata-preview",
                 TableFeature::AdaptiveMetadata => "adaptiveMetadata",
                 TableFeature::AdaptiveMetadataDev => "adaptiveMetadata-dev",
+                TableFeature::ColumnUpdatesPreview => "columnUpdates-preview",
+                TableFeature::ColumnUpdates => "columnUpdates",
                 TableFeature::AllowColumnDefaults => "allowColumnDefaults",
                 TableFeature::Collations => "collations",
                 TableFeature::CollationsPreview => "collations-preview",
@@ -1540,6 +1599,8 @@ mod tests {
         !cfg!(feature = "adaptive-metadata-in-dev")
     )]
     #[case::adaptive_metadata(TableFeature::AdaptiveMetadata, true)]
+    #[case::column_updates_preview(TableFeature::ColumnUpdatesPreview, true)]
+    #[case::column_updates(TableFeature::ColumnUpdates, true)]
     #[case::adaptive_metadata_dev(TableFeature::AdaptiveMetadataDev, true)]
     #[case::iceberg_native_v4(TableFeature::IcebergNativeV4, true)]
     #[case::iceberg_native_v4_dev(TableFeature::IcebergNativeV4Dev, true)]
@@ -1560,5 +1621,14 @@ mod tests {
                 "{feature}"
             );
         }
+    }
+
+    #[test]
+    fn column_updates_preview_support_follows_cargo_feature() {
+        let support = &TableFeature::ColumnUpdatesPreview.info().kernel_support;
+        #[cfg(feature = "column-updates-in-dev")]
+        assert!(matches!(support, KernelSupport::Custom(_)));
+        #[cfg(not(feature = "column-updates-in-dev"))]
+        assert!(matches!(support, KernelSupport::SnapshotLoadOnly));
     }
 }

@@ -1539,7 +1539,7 @@ mod test {
     use crate::table_properties::{
         ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1, ENABLE_ICEBERG_COMPAT_V2,
         ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4, ENABLE_IN_COMMIT_TIMESTAMPS,
-        ENABLE_ROW_TRACKING, TableProperties,
+        ENABLE_ROW_TRACKING, ROW_TRACKING_SUSPENDED, TableProperties,
     };
     use crate::unit_test_utils::{
         MockProtocolBuilder, MockTableConfigurationBuilder, assert_result_error_with_message,
@@ -3002,6 +3002,140 @@ mod test {
             .build();
         assert!(!config.is_feature_supported(&feature));
         assert!(!config.is_feature_enabled(&feature));
+    }
+
+    #[rstest]
+    #[case::load(Operation::SnapshotLoad, None)]
+    #[case::scan(Operation::Scan, Some("is not supported"))]
+    #[case::cdf(Operation::Cdf, Some("is not supported for CDF"))]
+    #[case::write(Operation::Write, Some("is not supported for writes"))]
+    fn column_updates_operation_support(
+        #[values(TableFeature::ColumnUpdatesPreview, TableFeature::ColumnUpdates)]
+        feature: TableFeature,
+        #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
+        #[case] operation: Operation,
+        #[case] expected_error: Option<&str>,
+    ) {
+        // GIVEN: an ECU table with valid dependencies but DV writes disabled.
+        let config = MockTableConfigurationBuilder::new()
+            .with_schema(test_schema_for_column_mapping(Some(mode)))
+            .with_column_mapping(mode)
+            .with_properties([(ENABLE_ROW_TRACKING, "true")])
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([
+                        feature.clone(),
+                        TableFeature::ColumnMapping,
+                        TableFeature::RowTracking,
+                        TableFeature::DomainMetadata,
+                        TableFeature::DeletionVectors,
+                    ])
+                    .build(),
+            )
+            .build();
+        config
+            .ensure_operation_supported(Operation::SnapshotLoad)
+            .unwrap();
+
+        // WHEN: the caller requests a table operation or a metadata-only replay.
+        let result = config.ensure_operation_supported(operation);
+        let metadata_result = config.ensure_no_load_only_features();
+
+        // THEN: only snapshot loading succeeds, and metadata replay cannot bypass the gate.
+        if let Some(message) = expected_error {
+            assert!(matches!(&result, Err(Error::Kernel(error))
+                if matches!(error.without_backtrace(), KernelError::Unsupported(_))));
+            assert_result_error_with_message(result, &format!("Feature '{feature}' {message}"));
+        } else {
+            result.unwrap();
+        }
+        assert_result_error_with_message(metadata_result, &format!("Feature '{feature}'"));
+    }
+
+    #[rstest]
+    #[case::mapping_not_supported(
+        Some(TableFeature::ColumnMapping),
+        None,
+        "true",
+        "false",
+        "requires 'columnMapping' to be enabled"
+    )]
+    #[case::mapping_not_enabled(
+        None,
+        Some(ColumnMappingMode::None),
+        "true",
+        "false",
+        "requires 'columnMapping' to be enabled"
+    )]
+    #[case::tracking_not_supported(
+        Some(TableFeature::RowTracking),
+        Some(ColumnMappingMode::Name),
+        "true",
+        "false",
+        "requires 'rowTracking' to be enabled"
+    )]
+    #[case::tracking_not_enabled(
+        None,
+        Some(ColumnMappingMode::Name),
+        "false",
+        "false",
+        "requires 'rowTracking' to be enabled"
+    )]
+    #[case::tracking_suspended(
+        None,
+        Some(ColumnMappingMode::Name),
+        "true",
+        "true",
+        "Row tracking cannot be enabled and suspended at the same time"
+    )]
+    #[case::dv_not_supported(
+        Some(TableFeature::DeletionVectors),
+        Some(ColumnMappingMode::Name),
+        "true",
+        "false",
+        "requires 'deletionVectors' to be supported"
+    )]
+    fn column_updates_dependency_requirements(
+        #[values(TableFeature::ColumnUpdatesPreview, TableFeature::ColumnUpdates)]
+        feature: TableFeature,
+        #[case] missing_feature: Option<TableFeature>,
+        #[case] mode: Option<ColumnMappingMode>,
+        #[case] tracking: &str,
+        #[case] suspended: &str,
+        #[case] expected_error: &str,
+    ) {
+        // GIVEN: an ECU table with one missing or disabled dependency.
+        let features = [
+            feature.clone(),
+            TableFeature::ColumnMapping,
+            TableFeature::RowTracking,
+            TableFeature::DomainMetadata,
+            TableFeature::DeletionVectors,
+        ];
+        let config = MockTableConfigurationBuilder::new()
+            .with_schema(test_schema_for_column_mapping(mode))
+            .with_column_mapping(mode)
+            .with_properties([
+                (ENABLE_ROW_TRACKING, tracking),
+                (ROW_TRACKING_SUSPENDED, suspended),
+            ])
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features(
+                        features
+                            .iter()
+                            .filter(|entry| Some(*entry) != missing_feature.as_ref()),
+                    )
+                    .build(),
+            )
+            .try_build();
+
+        // WHEN: table construction and snapshot loading validate the dependencies.
+        let result =
+            config.and_then(|config| config.ensure_operation_supported(Operation::SnapshotLoad));
+
+        // THEN: load-only support does not bypass the missing dependency.
+        assert_result_error_with_message(result, expected_error);
     }
 
     #[test]

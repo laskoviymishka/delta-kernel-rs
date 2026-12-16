@@ -138,8 +138,8 @@ impl ScanLogReplayProcessor {
 
     // Position of add.defaultRowCommitVersion in getters
     const DEFAULT_ROW_COMMIT_VERSION_INDEX: usize = 7;
-    const REMOVE_PATH_INDEX: usize = 8; // Position of "remove.path" in getters
-    const REMOVE_DV_START_INDEX: usize = 9; // Start position of remove deletion vector columns
+    const REMOVE_PATH_INDEX: usize = 8 + cfg!(feature = "column-updates-in-dev") as usize;
+    const REMOVE_DV_START_INDEX: usize = Self::REMOVE_PATH_INDEX + 1;
 
     /// Create a new [`ScanLogReplayProcessor`] instance
     pub(crate) fn new(
@@ -544,10 +544,14 @@ impl RowVisitor for AddRemoveDedupVisitor<'_, '_> {
                 (INTEGER, column_name!("add.deletionVector.offset")),
                 (LONG, column_name!("add.baseRowId")),
                 (LONG, column_name!("add.defaultRowCommitVersion")),
+                #[cfg(feature = "column-updates-in-dev")]
+                (crate::log_replay::COLUMN_FILES_TYPE.clone(), column_name!("add.columnFiles")),
                 (STRING, column_name!("remove.path")),
                 (STRING, column_name!("remove.deletionVector.storageType")),
                 (STRING, column_name!("remove.deletionVector.pathOrInlineDv")),
                 (INTEGER, column_name!("remove.deletionVector.offset")),
+                #[cfg(feature = "column-updates-in-dev")]
+                (crate::log_replay::COLUMN_FILES_TYPE.clone(), column_name!("remove.columnFiles")),
             ];
             let (types, names) = types_and_names.into_iter().unzip();
             (names, types).into()
@@ -567,7 +571,11 @@ impl RowVisitor for AddRemoveDedupVisitor<'_, '_> {
         let start = std::time::Instant::now();
 
         let is_log_batch = self.deduplicator.is_log_batch();
-        let expected_getters = if is_log_batch { 12 } else { 8 };
+        let expected_getters = if is_log_batch {
+            12 + 2 * usize::from(cfg!(feature = "column-updates-in-dev"))
+        } else {
+            ScanLogReplayProcessor::REMOVE_PATH_INDEX
+        };
         require!(
             getters.len() == expected_getters,
             KernelError::InternalError(format!(
@@ -862,6 +870,10 @@ impl ScanLogReplayProcessor {
             Self::ADD_DV_START_INDEX,
             Self::REMOVE_DV_START_INDEX,
             self.state_info.dv_normalization_root.clone(),
+            #[cfg(feature = "column-updates-in-dev")]
+            8,
+            #[cfg(feature = "column-updates-in-dev")]
+            13,
         );
         let (dedup_selection, row_transform_exprs, active_add_file_sizes) = {
             let mut visitor = AddRemoveDedupVisitor::new(

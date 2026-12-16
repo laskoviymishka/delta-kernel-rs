@@ -450,6 +450,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         {
             // TODO(#4490): preserve column-file metadata when ECU writes are supported.
             add_patch = add_patch
+                .drop("columnFiles")
                 .append(null_lit(ArrayType::new(
                     ColumnFileDescriptor::to_schema(),
                     false,

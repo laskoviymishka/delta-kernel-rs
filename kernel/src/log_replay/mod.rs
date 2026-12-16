@@ -85,7 +85,7 @@ pub(crate) static COLUMN_FILES_TYPE: std::sync::LazyLock<crate::schema::DataType
 
 /// Information we want to return to the add-dedup about file related actions
 pub(crate) struct FileActionInfo {
-    /// A key that uniquely identifies the file, includes the path and dv info
+    /// The logical file identity, including DV and column-file-set ids.
     pub(crate) key: FileActionKey,
     /// The size of the file. Might be 0 for removes
     pub(crate) size: u64,
@@ -97,16 +97,12 @@ pub(crate) struct FileActionInfo {
 ///
 /// This struct is embedded in visitors to track which files have been seen across multiple
 /// log batches. Since logs are processed newest-to-oldest, this deduplicator ensures that each
-/// unique file (identified by path and deletion vector ID) is processed only once. Performing
+/// unique logical file identity is processed only once. Performing
 /// deduplication at the visitor level avoids having to load all actions into memory at once,
 /// significantly reducing memory usage for large Delta tables with extensive history.
 ///
-/// TODO: Modify deduplication to track only file paths instead of (path, dv_unique_id).
-/// More info here: https://github.com/delta-io/delta-kernel-rs/issues/701
 pub(crate) struct FileActionDeduplicator<'seen> {
-    /// A set of (data file path, dv_unique_id) pairs that have been seen thus
-    /// far in the log for deduplication. This is a mutable reference to the set
-    /// of seen file keys that persists across multiple log batches.
+    /// Logical file identities seen across log batches.
     seen_file_keys: &'seen mut HashSet<FileActionKey>,
     // TODO: Consider renaming to `is_commit_batch`, `deduplicate_batch`, or `save_batch`
     // to better reflect its role in deduplication logic.
@@ -132,7 +128,7 @@ pub(crate) struct FileActionDeduplicator<'seen> {
 }
 
 impl<'seen> FileActionDeduplicator<'seen> {
-    // Hand-written (not `#[derive(Constructor)]`) so the eight-field constructor can carry the
+    // Hand-written (not `#[derive(Constructor)]`) so the constructor can carry the
     // `too_many_arguments` allow; the positional field order is the call-site argument order.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -168,20 +164,16 @@ impl<'seen> FileActionDeduplicator<'seen> {
     /// Returns `true` if we have seen the file and should ignore it, `false` if we have not seen it
     /// and should process it.
     pub(crate) fn check_and_record_seen(&mut self, key: FileActionKey) -> bool {
-        // Note: each (add.path + add.dv_unique_id()) pair has a
-        // unique Add + Remove pair in the log. For example:
-        // https://github.com/delta-io/delta/blob/master/spark/src/test/resources/delta/table-with-dv-large/_delta_log/00000000000000000001.json
-
         if self.seen_file_keys.contains(&key) {
             trace!(
-                "Ignoring duplicate ({}, {:?}) in scan, is log {}",
-                key.path, key.dv_unique_id, self.is_log_batch
+                "Ignoring duplicate {:?} in scan, is log {}",
+                key, self.is_log_batch
             );
             true
         } else {
             trace!(
-                "Including ({}, {:?}) in scan, is log {}",
-                key.path, key.dv_unique_id, self.is_log_batch
+                "Including {:?} in scan, is log {}",
+                key, self.is_log_batch
             );
             if self.is_log_batch {
                 // Remember file actions from this batch so we can ignore duplicates as we process

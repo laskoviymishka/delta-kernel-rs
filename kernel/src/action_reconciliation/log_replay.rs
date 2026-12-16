@@ -46,7 +46,7 @@ use crate::{KernelError, KernelResult, KernelResultIterator};
 /// Filters log segment actions for action reconciliation.
 pub(crate) struct ActionReconciliationProcessor {
     /// Tracks file actions that have been seen during log replay to avoid duplicates.
-    /// Contains (data file path, dv_unique_id) pairs as `FileActionKey` instances.
+    /// Uses the full logical file identity, including DV and column-file-set ids.
     seen_file_keys: HashSet<FileActionKey>,
     /// Indicates whether a protocol action has been seen in the log.
     seen_protocol: bool,

@@ -81,7 +81,7 @@ pub(crate) struct ScanPartitionValuesOptions {
 ///   catches remaining files the columnar pass cannot prune (e.g. null partition values where
 ///   null-safety conservatively keeps them).
 /// - Action Deduplication: Leverages the [`FileActionDeduplicator`] to ensure that for each unique
-///   file (identified by its path and deletion vector unique ID), only the latest valid Add action
+///   logical file identity, only the latest valid Add action
 ///   is processed.
 /// - Parse-error fallback: If transformation and data skipping return [`KernelError::ParseError`],
 ///   deduplicates the raw batch first, then retries transformation and data skipping on the
@@ -108,7 +108,7 @@ pub(crate) struct ScanLogReplayProcessor {
     /// remain available internally but are absent from returned `ScanMetadata`.
     stats_output_projection: Option<Arc<dyn ExpressionEvaluator>>,
     state_info: Arc<StateInfo>,
-    /// A set of (data file path, dv_unique_id) pairs that have been seen thus
+    /// A set of logical file identities that have been seen thus
     /// far in the log. This is used to filter out files with Remove actions as
     /// well as duplicate entries in the log.
     seen_file_keys: HashSet<FileActionKey>,

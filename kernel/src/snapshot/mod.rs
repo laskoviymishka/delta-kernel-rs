@@ -1763,16 +1763,21 @@ impl Snapshot {
             .into());
         }
         let segment = self.log_compaction_segment(start_version, end_version)?;
-        let actions = MetadataPlanner::new(&segment, ActionSet::ALL, true)
-            .with_stats(StatsOptions::json_only())
-            .replay()?
-            .project_patch(|patch| {
-                // Replay ignores dataChange in compacted state; use true for both file actions.
-                patch
-                    .replace_expr_at([ADD_NAME], "dataChange", lit(true))
-                    .replace_expr_at([REMOVE_NAME], "dataChange", lit(true))
-                    .drop(VERSION)
-            })?;
+        let actions = MetadataPlanner::new(
+            &segment,
+            self.table_configuration().protocol(),
+            ActionSet::ALL,
+            true,
+        )
+        .with_stats(StatsOptions::json_only())
+        .replay()?
+        .project_patch(|patch| {
+            // Replay ignores dataChange in compacted state; use true for both file actions.
+            patch
+                .replace_expr_at([ADD_NAME], "dataChange", lit(true))
+                .replace_expr_at([REMOVE_NAME], "dataChange", lit(true))
+                .drop(VERSION)
+        })?;
         let path =
             ParsedLogPath::new_log_compaction(self.table_root(), start_version, end_version)?;
         let plan = PlanBuilder::write_json([actions], WriteJson::new(path.location))?

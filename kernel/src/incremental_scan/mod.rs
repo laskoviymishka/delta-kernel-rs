@@ -723,9 +723,15 @@ impl RowVisitor for IncrementalDedupVisitor<'_, '_> {
                 (STRING, column_name!("remove.deletionVector.pathOrInlineDv")),
                 (INTEGER, column_name!("remove.deletionVector.offset")),
                 #[cfg(feature = "column-updates-in-dev")]
-                (crate::log_replay::COLUMN_FILES_TYPE.clone(), column_name!("add.columnFiles")),
+                (
+                    crate::log_replay::COLUMN_FILES_TYPE.clone(),
+                    column_name!("add.columnFiles"),
+                ),
                 #[cfg(feature = "column-updates-in-dev")]
-                (crate::log_replay::COLUMN_FILES_TYPE.clone(), column_name!("remove.columnFiles")),
+                (
+                    crate::log_replay::COLUMN_FILES_TYPE.clone(),
+                    column_name!("remove.columnFiles"),
+                ),
             ];
             let (types, names) = columns.into_iter().unzip();
             (names, types).into()
@@ -776,3 +782,6 @@ impl RowVisitor for IncrementalDedupVisitor<'_, '_> {
 
 #[cfg(all(test, feature = "adaptive-metadata-in-dev"))]
 mod amt_tests;
+
+#[cfg(all(test, feature = "column-updates-in-dev"))]
+mod tests;

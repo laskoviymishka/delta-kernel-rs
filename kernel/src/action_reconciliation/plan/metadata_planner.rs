@@ -7,8 +7,8 @@ use crate::action_reconciliation::file_metadata::{
     PARTITION_VALUES_PARSED_FIELD as PARTITION_VALUES_PARSED, STATS_FIELD as STATS,
 };
 use crate::actions::{
-    ADD_FIELD, ADD_NAME, ADD_SCHEMA, Add, NUM_RECORDS, REMOVE_NAME, STATS_PARSED,
-    Protocol, get_all_actions_schema,
+    ADD_FIELD, ADD_NAME, ADD_SCHEMA, Add, NUM_RECORDS, Protocol, REMOVE_NAME, STATS_PARSED,
+    get_all_actions_schema,
 };
 use crate::checkpoint::CheckpointInfo;
 use crate::checkpoint::collation_stats::source_collation_stats;

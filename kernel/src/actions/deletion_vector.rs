@@ -333,6 +333,8 @@ impl DeletionVectorDescriptor {
     /// kernel uses in the `FileActionKey`s it produces for that table (for example, from an
     /// incremental scan). On tables with adaptiveMetadata enabled, descriptors that name the same
     /// DV file under different storage types share an id.
+    /// This is only the DV component of a file action key; ECU actions also require their
+    /// column-file-set id.
     pub fn unique_id_for(&self, snapshot: &Snapshot) -> KernelResult<String> {
         Self::unique_id_with_root(
             &self.storage_type.to_string(),

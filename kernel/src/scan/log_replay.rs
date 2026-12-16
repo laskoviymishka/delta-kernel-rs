@@ -545,13 +545,19 @@ impl RowVisitor for AddRemoveDedupVisitor<'_, '_> {
                 (LONG, column_name!("add.baseRowId")),
                 (LONG, column_name!("add.defaultRowCommitVersion")),
                 #[cfg(feature = "column-updates-in-dev")]
-                (crate::log_replay::COLUMN_FILES_TYPE.clone(), column_name!("add.columnFiles")),
+                (
+                    crate::log_replay::COLUMN_FILES_TYPE.clone(),
+                    column_name!("add.columnFiles"),
+                ),
                 (STRING, column_name!("remove.path")),
                 (STRING, column_name!("remove.deletionVector.storageType")),
                 (STRING, column_name!("remove.deletionVector.pathOrInlineDv")),
                 (INTEGER, column_name!("remove.deletionVector.offset")),
                 #[cfg(feature = "column-updates-in-dev")]
-                (crate::log_replay::COLUMN_FILES_TYPE.clone(), column_name!("remove.columnFiles")),
+                (
+                    crate::log_replay::COLUMN_FILES_TYPE.clone(),
+                    column_name!("remove.columnFiles"),
+                ),
             ];
             let (types, names) = types_and_names.into_iter().unzip();
             (names, types).into()
@@ -1089,6 +1095,59 @@ mod tests {
             (),
             validate_simple,
         );
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    #[rstest]
+    #[case::same_commit(false, false)]
+    #[case::two_commits(true, false)]
+    #[case::checkpoint(true, true)]
+    fn column_file_identity_keeps_scan_add(
+        #[case] split_batches: bool,
+        #[case] checkpoint: bool,
+        #[values(false, true)] add_first: bool,
+        #[values(false, true)] owner_first: bool,
+        #[values(false, true)] with_dv: bool,
+    ) -> Result<()> {
+        // GIVEN: a base removal and ECU add share a path and unchanged DV.
+        let engine = SyncEngine::new();
+        let state = get_simple_state_info(schema_ref! { nullable "value": LONG }, vec![])?;
+        let mut processor = ScanLogReplayProcessor::new(
+            &engine,
+            Arc::new(state),
+            test_checkpoint_info(),
+            ScanStatsOptions::default(),
+            ScanPartitionValuesOptions::default(),
+        )?;
+        let mut rows = [("remove", None), ("add", Some("cf"))];
+        if add_first {
+            rows.reverse();
+        }
+        let batches: Vec<_> = if split_batches {
+            rows.chunks(1).collect()
+        } else {
+            vec![&rows[..]]
+        };
+
+        // WHEN: replay reads the actions together or across commit/checkpoint batches.
+        let mut adds = 0;
+        for (batch_index, rows) in batches.into_iter().enumerate() {
+            let batch = crate::unit_test_utils::column_update_batch(rows, owner_first, with_dv);
+            let result = processor.process_actions_batch(ActionsBatch::new(
+                batch,
+                !(checkpoint && batch_index == 1),
+            ))?;
+            adds += result
+                .scan_files
+                .selection_vector()
+                .iter()
+                .filter(|keep| **keep)
+                .count();
+        }
+
+        // THEN: the base removal cannot cancel the distinct column-file-set identity.
+        assert_eq!(adds, 1);
+        Ok(())
     }
 
     #[rstest]

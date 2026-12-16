@@ -22,8 +22,12 @@ use url::Url;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 #[cfg(feature = "column-updates-in-dev")]
-use crate::actions::{ColumnFileDescriptor, ROW_COMMIT_VERSION_FIELD_ID, visitors::visit_column_files};
+use crate::actions::{
+    ColumnFileDescriptor, ROW_COMMIT_VERSION_FIELD_ID, visitors::visit_column_files,
+};
 use crate::engine_data::{GetData, TypedGetData};
+#[cfg(feature = "column-updates-in-dev")]
+use crate::schema::ToSchema as _;
 use crate::{EngineData, KernelResult};
 
 /// The subset of file action fields that uniquely identifies it in the log, used for deduplication
@@ -48,7 +52,11 @@ impl FileActionKey {
         column_file_set_id: Option<String>,
     ) -> Self {
         let path = path.into();
-        Self { path, dv_unique_id, column_file_set_id }
+        Self {
+            path,
+            dv_unique_id,
+            column_file_set_id,
+        }
     }
 
     /// The data file path, as stored on the action.
@@ -72,7 +80,6 @@ impl FileActionKey {
 #[cfg(feature = "column-updates-in-dev")]
 pub(crate) static COLUMN_FILES_TYPE: std::sync::LazyLock<crate::schema::DataType> =
     std::sync::LazyLock::new(|| {
-        use crate::schema::ToSchema as _;
         crate::schema::ArrayType::new(ColumnFileDescriptor::to_schema(), false).into()
     });
 
@@ -219,11 +226,11 @@ impl<'seen> FileActionDeduplicator<'seen> {
                 }
             };
             let dv_unique_id = self.extract_dv_unique_id(i, getters, self.add_dv_start_index)?;
+            #[cfg(not(feature = "column-updates-in-dev"))]
             let column_file_set_id = None;
             #[cfg(feature = "column-updates-in-dev")]
-            let column_file_set_id = self.extract_column_file_set_id(
-                i, getters[self.add_column_files_index],
-            )?;
+            let column_file_set_id =
+                self.extract_column_file_set_id(i, getters[self.add_column_files_index])?;
             return Ok(Some(FileActionInfo {
                 key: FileActionKey::new(path, dv_unique_id, column_file_set_id),
                 size,
@@ -240,11 +247,11 @@ impl<'seen> FileActionDeduplicator<'seen> {
         // Try to extract a remove action by the required path column
         if let Some(path) = getters[self.remove_path_index].get_str(i, "remove.path")? {
             let dv_unique_id = self.extract_dv_unique_id(i, getters, self.remove_dv_start_index)?;
+            #[cfg(not(feature = "column-updates-in-dev"))]
             let column_file_set_id = None;
             #[cfg(feature = "column-updates-in-dev")]
-            let column_file_set_id = self.extract_column_file_set_id(
-                i, getters[self.remove_column_files_index],
-            )?;
+            let column_file_set_id =
+                self.extract_column_file_set_id(i, getters[self.remove_column_files_index])?;
             return Ok(Some(FileActionInfo {
                 key: FileActionKey::new(path, dv_unique_id, column_file_set_id),
                 size: 0,
@@ -389,6 +396,15 @@ mod tests {
     }
 
     impl<'a> GetData<'a> for MockGetData {
+        #[cfg(feature = "column-updates-in-dev")]
+        fn get_struct_list(
+            &'a self,
+            _row_index: usize,
+            _field_name: &str,
+        ) -> KernelResult<Option<crate::engine_data::StructList<'a>>> {
+            Ok(None)
+        }
+
         fn get_str(&'a self, row_index: usize, field_name: &str) -> KernelResult<Option<&'a str>> {
             if let Some(error_msg) = self.errors.get(&(row_index, field_name.to_string())) {
                 return Err(crate::KernelError::Generic(error_msg.clone()));
@@ -442,6 +458,10 @@ mod tests {
             2, // add_dv_start_index
             6, // remove_dv_start_index
             dv_normalization_root,
+            #[cfg(feature = "column-updates-in-dev")]
+            9,
+            #[cfg(feature = "column-updates-in-dev")]
+            10,
         )
     }
 
@@ -475,6 +495,10 @@ mod tests {
             remove_mock.unwrap_or(empty_ref), // 6: remove.dv.storageType
             remove_mock.unwrap_or(empty_ref), // 7: remove.dv.pathOrInlineDv
             remove_mock.unwrap_or(empty_ref), // 8: remove.dv.offset
+            #[cfg(feature = "column-updates-in-dev")]
+            empty_ref,
+            #[cfg(feature = "column-updates-in-dev")]
+            empty_ref,
         ]
     }
 
@@ -670,12 +694,12 @@ mod tests {
         let mut seen = HashSet::new();
 
         // Pre-populate with an existing key
-        let pre_existing_key = FileActionKey::new("existing.parquet", None);
+        let pre_existing_key = FileActionKey::new("existing.parquet", None, None);
         seen.insert(pre_existing_key.clone());
 
-        let key1 = FileActionKey::new("file1.parquet", None);
-        let key2 = FileActionKey::new("file2.parquet", None);
-        let key_with_dv = FileActionKey::new("file1.parquet", Some("dv1".to_string()));
+        let key1 = FileActionKey::new("file1.parquet", None, None);
+        let key2 = FileActionKey::new("file2.parquet", None, None);
+        let key_with_dv = FileActionKey::new("file1.parquet", Some("dv1".to_string()), None);
 
         // Test with log batch (should record keys)
         {
@@ -703,7 +727,7 @@ mod tests {
         {
             let mut deduplicator = create_deduplicator(&mut seen, false);
 
-            let new_key = FileActionKey::new("new.parquet", None);
+            let new_key = FileActionKey::new("new.parquet", None, None);
 
             // First time seeing new_key in checkpoint, should return false but NOT record it
             assert!(!deduplicator.check_and_record_seen(new_key.clone()));
@@ -713,6 +737,25 @@ mod tests {
             // Existing keys from seen set should still be detected
             assert!(deduplicator.check_and_record_seen(key1.clone()));
         }
+    }
+
+    #[rstest]
+    fn column_file_identity_preserves_non_ecu_keys(
+        #[values(None, Some("dv"))] dv_id: Option<&str>,
+    ) {
+        // GIVEN: two independently constructed ordinary file action keys.
+        let first = FileActionKey::new("base.parquet", dv_id.map(str::to_string), None);
+        let second = FileActionKey::new("base.parquet", dv_id.map(str::to_string), None);
+
+        // WHEN: callers compare and hash them.
+        let keys = HashSet::from([first.clone(), second.clone()]);
+
+        // THEN: their identity is still determined by path and DV alone.
+        assert_eq!(first, second);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(first.path(), "base.parquet");
+        assert_eq!(first.dv_unique_id(), dv_id);
+        assert_eq!(first.column_file_set_id(), None);
     }
 
     #[test]

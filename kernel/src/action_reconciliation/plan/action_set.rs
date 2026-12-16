@@ -6,8 +6,8 @@ use std::sync::LazyLock;
 
 use crate::KernelResult;
 use crate::actions::{
-    ADD_NAME, DOMAIN_METADATA_NAME, METADATA_NAME, PROTOCOL_NAME, REMOVE_NAME,
-    SET_TRANSACTION_NAME, Protocol, action_presence_leaf, get_all_actions_schema,
+    ADD_NAME, DOMAIN_METADATA_NAME, METADATA_NAME, PROTOCOL_NAME, Protocol, REMOVE_NAME,
+    SET_TRANSACTION_NAME, action_presence_leaf, get_all_actions_schema,
 };
 use crate::expressions::{
     ColumnName, Expression as Expr, Predicate, col, column_name, joined_column_expr,
@@ -146,9 +146,13 @@ impl ActionSet {
     ) -> KernelResult<(StructField, Expr)> {
         #[cfg(feature = "column-updates-in-dev")]
         if self.live_adds
-            && _protocol.reader_features().into_iter().flatten().any(|feature| {
-                matches!(feature.as_ref(), "columnUpdates-preview" | "columnUpdates")
-            })
+            && _protocol
+                .reader_features()
+                .into_iter()
+                .flatten()
+                .any(|feature| {
+                    matches!(feature.as_ref(), "columnUpdates-preview" | "columnUpdates")
+                })
         {
             // TODO(#4490): Extract the owning column file location in the portable key expression.
             return Err(crate::KernelError::unsupported(

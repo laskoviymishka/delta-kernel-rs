@@ -689,9 +689,15 @@ impl RowVisitor for ActionReconciliationVisitor<'_> {
                 (STRING, column_name!("domainMetadata.domain")),
                 (BOOLEAN, column_name!("domainMetadata.removed")),
                 #[cfg(feature = "column-updates-in-dev")]
-                (crate::log_replay::COLUMN_FILES_TYPE.clone(), column_name!("add.columnFiles")),
+                (
+                    crate::log_replay::COLUMN_FILES_TYPE.clone(),
+                    column_name!("add.columnFiles"),
+                ),
                 #[cfg(feature = "column-updates-in-dev")]
-                (crate::log_replay::COLUMN_FILES_TYPE.clone(), column_name!("remove.columnFiles")),
+                (
+                    crate::log_replay::COLUMN_FILES_TYPE.clone(),
+                    column_name!("remove.columnFiles"),
+                ),
             ];
             let (types, names) = types_and_names.into_iter().unzip();
             (names, types).into()
@@ -730,6 +736,47 @@ mod tests {
     fn create_batch(json_strings: Vec<&str>) -> KernelResult<ActionsBatch> {
         let actions = parse_json_batch(StringArray::from(json_strings));
         Ok(ActionsBatch::new(actions, true))
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    #[rstest::rstest]
+    #[case::same_commit(false, false)]
+    #[case::two_commits(true, false)]
+    #[case::checkpoint(true, true)]
+    fn column_file_identity_keeps_reconciled_actions(
+        #[case] split_batches: bool,
+        #[case] checkpoint: bool,
+        #[values(false, true)] add_first: bool,
+        #[values(None, Some("old-cf"))] old_set_id: Option<&str>,
+        #[values(false, true)] with_dv: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: replacement actions differ only in their column-file-set identity.
+        let mut rows = [("remove", old_set_id), ("add", Some("new-cf"))];
+        if add_first {
+            rows.reverse();
+        }
+        let batches: Vec<_> = if split_batches {
+            rows.chunks(1).collect()
+        } else {
+            vec![&rows[..]]
+        };
+        let mut processor = ActionReconciliationProcessor::new(0, None, None);
+
+        // WHEN: reconciliation reads commit and checkpoint batches newest first.
+        let mut counts = (0, 0);
+        for (batch_index, rows) in batches.into_iter().enumerate() {
+            let batch = crate::unit_test_utils::column_update_batch(rows, false, with_dv);
+            let result = processor.process_actions_batch(ActionsBatch::new(
+                batch,
+                !(checkpoint && batch_index == 1),
+            ))?;
+            counts.0 += result.add_actions_count;
+            counts.1 += result.remove_actions_count;
+        }
+
+        // THEN: both the live add and the distinct tombstone survive.
+        assert_eq!(counts, (1, 1));
+        Ok(())
     }
 
     /// Helper function which applies the [`ActionReconciliationProcessor`] to a set of

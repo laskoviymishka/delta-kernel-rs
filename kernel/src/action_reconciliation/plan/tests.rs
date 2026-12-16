@@ -5,7 +5,7 @@ use ::test_utils::{assert_batches_sorted_eq, build_snapshot};
 use rstest::rstest;
 use url::Url;
 
-use super::action_set::ActionSet;
+use super::action_set::{ActionSet, ActionSource};
 use super::*;
 use crate::actions::{DomainMetadata, SetTransaction, get_all_actions_schema};
 use crate::arrow::compute::{concat_batches, filter_record_batch, is_not_null};
@@ -26,6 +26,61 @@ use crate::unit_test_utils::{
     create_log_path_with_size, create_remove_action,
 };
 use crate::{KernelError, Result, Snapshot};
+
+#[rstest]
+#[case::commit(ActionSource::Commit)]
+#[case::checkpoint(ActionSource::Checkpoint)]
+#[case::crc(ActionSource::Crc)]
+fn column_file_identity_declarative_guard(
+    #[case] source: ActionSource,
+    #[values("columnUpdates-preview", "columnUpdates")] feature: &str,
+    #[values(false, true)] file_actions: bool,
+) {
+    // GIVEN: the protocol declares ECU, independently of the selected source representation.
+    let features = [TableFeature::from(feature.to_string())];
+    let protocol = MockProtocolBuilder::new()
+        .with_reader_features(&features)
+        .with_writer_features(&features)
+        .build();
+    let actions = if file_actions {
+        ActionSet::live_adds()
+    } else {
+        ActionSet {
+            metadata: true,
+            ..Default::default()
+        }
+    };
+
+    // WHEN: declarative replay attempts to construct its action key.
+    let result = actions.key(source, &protocol);
+
+    // THEN: the gated file lane fails loudly instead of silently using a path/DV-only key.
+    if cfg!(feature = "column-updates-in-dev") && file_actions {
+        let error = result.unwrap_err();
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::Unsupported(_)
+        ));
+        assert!(error.to_string().contains("does not support columnFiles"));
+    } else {
+        assert!(result.is_ok());
+    }
+}
+
+#[rstest]
+#[case::commit(ActionSource::Commit)]
+#[case::checkpoint(ActionSource::Checkpoint)]
+#[case::crc(ActionSource::Crc)]
+fn column_file_identity_non_ecu_declarative_key(#[case] source: ActionSource) {
+    // GIVEN: a protocol without ECU, even when the cargo feature is enabled.
+    let protocol = MockProtocolBuilder::new().build();
+
+    // WHEN: the declarative file lane builds its key.
+    let result = ActionSet::live_adds().key(source, &protocol);
+
+    // THEN: ordinary file replay remains available.
+    assert!(result.is_ok());
+}
 
 #[rstest]
 #[case::live_adds(ActionSet::live_adds())]

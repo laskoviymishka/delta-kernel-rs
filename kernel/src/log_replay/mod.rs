@@ -21,6 +21,8 @@ use tracing::{trace, warn};
 use url::Url;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
+#[cfg(feature = "column-updates-in-dev")]
+use crate::actions::{ColumnFileDescriptor, ROW_COMMIT_VERSION_FIELD_ID, visitors::visit_column_files};
 use crate::engine_data::{GetData, TypedGetData};
 use crate::{EngineData, KernelResult};
 
@@ -30,16 +32,23 @@ use crate::{EngineData, KernelResult};
 pub struct FileActionKey {
     path: String,
     dv_unique_id: Option<String>,
+    column_file_set_id: Option<String>,
 }
 
 impl FileActionKey {
-    /// Build a key from a path and optional deletion-vector unique id. Derive the id with
+    /// Build a key from a path, deletion-vector id, and column-file-set id. Derive the DV id with
     /// [`DeletionVectorDescriptor::unique_id_for`] so it matches the keys kernel produces.
+    /// The column-file-set id is the location of the column file owning field id 2147483539;
+    /// pass `None` for actions without column files.
     ///
     /// [`DeletionVectorDescriptor::unique_id_for`]: crate::actions::deletion_vector::DeletionVectorDescriptor::unique_id_for
-    pub fn new(path: impl Into<String>, dv_unique_id: Option<String>) -> Self {
+    pub fn new(
+        path: impl Into<String>,
+        dv_unique_id: Option<String>,
+        column_file_set_id: Option<String>,
+    ) -> Self {
         let path = path.into();
-        Self { path, dv_unique_id }
+        Self { path, dv_unique_id, column_file_set_id }
     }
 
     /// The data file path, as stored on the action.
@@ -53,7 +62,19 @@ impl FileActionKey {
     pub fn dv_unique_id(&self) -> Option<&str> {
         self.dv_unique_id.as_deref()
     }
+
+    /// Location of the column file owning the row commit version field, if present.
+    pub fn column_file_set_id(&self) -> Option<&str> {
+        self.column_file_set_id.as_deref()
+    }
 }
+
+#[cfg(feature = "column-updates-in-dev")]
+pub(crate) static COLUMN_FILES_TYPE: std::sync::LazyLock<crate::schema::DataType> =
+    std::sync::LazyLock::new(|| {
+        use crate::schema::ToSchema as _;
+        crate::schema::ArrayType::new(ColumnFileDescriptor::to_schema(), false).into()
+    });
 
 /// Information we want to return to the add-dedup about file related actions
 pub(crate) struct FileActionInfo {
@@ -97,6 +118,10 @@ pub(crate) struct FileActionDeduplicator<'seen> {
     remove_dv_start_index: usize,
     /// Table root for normalizing paths. `Some` iff adaptiveMetadata is enabled.
     dv_normalization_root: Option<Url>,
+    #[cfg(feature = "column-updates-in-dev")]
+    add_column_files_index: usize,
+    #[cfg(feature = "column-updates-in-dev")]
+    remove_column_files_index: usize,
 }
 
 impl<'seen> FileActionDeduplicator<'seen> {
@@ -112,6 +137,8 @@ impl<'seen> FileActionDeduplicator<'seen> {
         add_dv_start_index: usize,
         remove_dv_start_index: usize,
         dv_normalization_root: Option<Url>,
+        #[cfg(feature = "column-updates-in-dev")] add_column_files_index: usize,
+        #[cfg(feature = "column-updates-in-dev")] remove_column_files_index: usize,
     ) -> Self {
         Self {
             seen_file_keys,
@@ -122,6 +149,10 @@ impl<'seen> FileActionDeduplicator<'seen> {
             add_dv_start_index,
             remove_dv_start_index,
             dv_normalization_root,
+            #[cfg(feature = "column-updates-in-dev")]
+            add_column_files_index,
+            #[cfg(feature = "column-updates-in-dev")]
+            remove_column_files_index,
         }
     }
 
@@ -188,8 +219,13 @@ impl<'seen> FileActionDeduplicator<'seen> {
                 }
             };
             let dv_unique_id = self.extract_dv_unique_id(i, getters, self.add_dv_start_index)?;
+            let column_file_set_id = None;
+            #[cfg(feature = "column-updates-in-dev")]
+            let column_file_set_id = self.extract_column_file_set_id(
+                i, getters[self.add_column_files_index],
+            )?;
             return Ok(Some(FileActionInfo {
-                key: FileActionKey::new(path, dv_unique_id),
+                key: FileActionKey::new(path, dv_unique_id, column_file_set_id),
                 size,
                 is_add: true,
             }));
@@ -204,8 +240,13 @@ impl<'seen> FileActionDeduplicator<'seen> {
         // Try to extract a remove action by the required path column
         if let Some(path) = getters[self.remove_path_index].get_str(i, "remove.path")? {
             let dv_unique_id = self.extract_dv_unique_id(i, getters, self.remove_dv_start_index)?;
+            let column_file_set_id = None;
+            #[cfg(feature = "column-updates-in-dev")]
+            let column_file_set_id = self.extract_column_file_set_id(
+                i, getters[self.remove_column_files_index],
+            )?;
             return Ok(Some(FileActionInfo {
-                key: FileActionKey::new(path, dv_unique_id),
+                key: FileActionKey::new(path, dv_unique_id, column_file_set_id),
                 size: 0,
                 is_add: false,
             }));
@@ -221,6 +262,19 @@ impl<'seen> FileActionDeduplicator<'seen> {
     /// `false` indicates we are processing a batch from a checkpoint.
     pub(crate) fn is_log_batch(&self) -> bool {
         self.is_log_batch
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    fn extract_column_file_set_id<'a>(
+        &self,
+        row_index: usize,
+        getter: &'a dyn GetData<'a>,
+    ) -> KernelResult<Option<String>> {
+        Ok(visit_column_files(row_index, getter)?
+            .into_iter()
+            .flatten()
+            .find(|file| file.field_ids.contains(&ROW_COMMIT_VERSION_FIELD_ID))
+            .map(|file| file.location))
     }
 
     /// Extracts the deletion vector unique ID if it exists.

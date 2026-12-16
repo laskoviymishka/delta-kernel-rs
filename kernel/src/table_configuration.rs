@@ -3086,7 +3086,7 @@ mod test {
         Some(ColumnMappingMode::Name),
         "true",
         "true",
-        "requires 'rowTracking' to be enabled"
+        "Row tracking cannot be enabled and suspended at the same time"
     )]
     #[case::dv_not_supported(
         Some(TableFeature::DeletionVectors),
@@ -3128,10 +3128,11 @@ mod test {
                     )
                     .build(),
             )
-            .build();
+            .try_build();
 
-        // WHEN: snapshot loading validates the feature requirements.
-        let result = config.ensure_operation_supported(Operation::SnapshotLoad);
+        // WHEN: table construction and snapshot loading validate the dependencies.
+        let result =
+            config.and_then(|config| config.ensure_operation_supported(Operation::SnapshotLoad));
 
         // THEN: load-only support does not bypass the missing dependency.
         assert_result_error_with_message(result, expected_error);

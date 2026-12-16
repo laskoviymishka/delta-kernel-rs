@@ -53,11 +53,11 @@ fn setup_test() -> (
 }
 
 fn key(path: &str) -> FileActionKey {
-    FileActionKey::new(path, None)
+    FileActionKey::new(path, None, None)
 }
 
 fn key_with_dv(path: &str, dv_unique_id: &str) -> FileActionKey {
-    FileActionKey::new(path, Some(dv_unique_id.to_string()))
+    FileActionKey::new(path, Some(dv_unique_id.to_string()), None)
 }
 
 fn live_add_count(listing: &IncrementalListing) -> usize {

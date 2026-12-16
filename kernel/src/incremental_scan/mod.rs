@@ -273,7 +273,8 @@ enum AddSkipping {
 /// the live file-key sets.
 ///
 /// An Add is "live" at the target if, walking commits newest-first and keying by
-/// `(path, dv_unique_id)`, it is the first occurrence of that key (first-seen-wins dedup)
+/// `(path, dv_unique_id, column_file_set_id)`, it is the first occurrence of that key
+/// (first-seen-wins dedup)
 /// and no later commit in the range contains a Remove for the same key — i.e. the file is
 /// still in the table at `target_version`.
 ///
@@ -523,10 +524,9 @@ impl std::fmt::Debug for IncrementalScanStream {
 /// Live file-key sets without cross-snapshot classification, returned by
 /// [`IncrementalScanStream::into_summary`].
 ///
-/// Each set element is a [`FileActionKey`] of `(path, dv_unique_id)`. Consumers should match
-/// on the full key rather than just the path: the same path with different DV ids (e.g. an
-/// `add(P, dv=new) + remove(P, dv=old)` DV-replacement pair) refers to distinct logical
-/// files, and collapsing to path alone loses that distinction.
+/// Each set element is a [`FileActionKey`] of `(path, dv_unique_id, column_file_set_id)`.
+/// Consumers must match the full key: the same path with different DV or column-file-set ids
+/// refers to distinct logical files.
 ///
 /// To compare against keys built from a [`DeletionVectorDescriptor`], derive the DV id with
 /// [`DeletionVectorDescriptor::unique_id_for`] using the scan's target snapshot.
@@ -541,10 +541,10 @@ pub struct IncrementalScanSummary {
     /// Inclusive upper bound; equals the source snapshot's version.
     pub target_version: Version,
     /// File keys of live Add actions in `(base_version, target_version]` (i.e. Adds whose
-    /// `(path, dv_unique_id)` is still present at `target_version`).
+    /// full logical file identity is still present at `target_version`).
     pub live_adds: HashSet<FileActionKey>,
     /// File keys of Remove actions in `(base_version, target_version]`, deduped
-    /// first-seen-wins by `(path, dv_unique_id)`.
+    /// first-seen-wins by full logical file identity.
     pub removes: HashSet<FileActionKey>,
 }
 
@@ -575,8 +575,8 @@ impl std::fmt::Debug for IncrementalListing {
 /// the delta layer and use the union `removes U duplicate_adds` as the remove-mask
 /// against the base. Both sets are required: `removes` masks files that left the table;
 /// `duplicate_adds` masks the stale base entry of each file the range re-added with new
-/// metadata. Matching against the full `(path, dv_unique_id)` key (not path alone) keeps
-/// distinct DV-revision entries separate.
+/// metadata. Matching against the full key keeps distinct DV and column-file-set revisions
+/// separate.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct IncrementalScanSummaryAgainstBase {
@@ -620,7 +620,7 @@ impl std::fmt::Debug for IncrementalListingAgainstBase {
 /// once for the batch and AND-ed into the live-Add selection: an Add whose stats prove it
 /// cannot match the predicate is dropped from both the emitted selection vector and the
 /// `live_adds` set, keeping the streamed batches and the summary consistent. A skipped Add
-/// still advances dedup state (its `(path, dv_unique_id)` key is recorded as seen) so an
+/// still advances dedup state (its full key is recorded as seen) so an
 /// older duplicate of the same file cannot leak through, matching newest-wins semantics.
 /// Removes are never skipped.
 fn process_batch(
@@ -653,6 +653,10 @@ fn process_batch(
         ADD_DV_START_INDEX,
         REMOVE_DV_START_INDEX,
         dv_normalization_root,
+        #[cfg(feature = "column-updates-in-dev")]
+        ADD_COLUMN_FILES_INDEX,
+        #[cfg(feature = "column-updates-in-dev")]
+        REMOVE_COLUMN_FILES_INDEX,
     );
     let mut visitor = IncrementalDedupVisitor {
         deduplicator,
@@ -679,14 +683,18 @@ const ADD_SIZE_INDEX: usize = 1;
 const ADD_DV_START_INDEX: usize = 2; // .storageType, .pathOrInlineDv, .offset
 const REMOVE_PATH_INDEX: usize = 5;
 const REMOVE_DV_START_INDEX: usize = 6; // .storageType, .pathOrInlineDv, .offset
-const NUM_GETTERS: usize = 9; // 5 add + 4 remove columns
+const ADD_COLUMN_FILES_INDEX: usize = REMOVE_DV_START_INDEX + 3;
+#[cfg(feature = "column-updates-in-dev")]
+const REMOVE_COLUMN_FILES_INDEX: usize = ADD_COLUMN_FILES_INDEX + 1;
+const NUM_GETTERS: usize =
+    ADD_COLUMN_FILES_INDEX + 2 * cfg!(feature = "column-updates-in-dev") as usize;
 
 // We share `FileActionDeduplicator` with the scan path but not `AddRemoveDedupVisitor`:
 // that visitor is wired to scan-only state (`StateInfo`, `ScanMetrics`, per-row transform
 // expressions, partition value parsing, base row id) and only outputs Adds. Removes are
 // folded into `seen_file_keys` as a side effect and never surfaced to the caller. The
 // incremental scan needs both live Adds and Removes exposed (keyed by
-// `(path, dv_unique_id)`), and it deliberately skips the scan-only per-row work, so a
+// the full logical file identity), and it skips the scan-only per-row work, so a
 // slimmer visitor is the right shape here.
 struct IncrementalDedupVisitor<'a, 'seen> {
     deduplicator: FileActionDeduplicator<'seen>,
@@ -701,7 +709,7 @@ struct IncrementalDedupVisitor<'a, 'seen> {
 impl RowVisitor for IncrementalDedupVisitor<'_, '_> {
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
         // The DV columns are needed because [`FileActionDeduplicator`] keys on
-        // `(path, dv_unique_id)`, not path alone. Same path with different DVs (e.g. an
+        // the full logical file identity, not path alone. Same path with different DVs (e.g. an
         // `add(P, dv=new) + remove(P, dv=old)` DV-replacement pair) are distinct file
         // identities and must be tracked separately so newer-wins dedup is correct.
         static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
@@ -718,6 +726,16 @@ impl RowVisitor for IncrementalDedupVisitor<'_, '_> {
                 (STRING, column_name!("remove.deletionVector.storageType")),
                 (STRING, column_name!("remove.deletionVector.pathOrInlineDv")),
                 (INTEGER, column_name!("remove.deletionVector.offset")),
+                #[cfg(feature = "column-updates-in-dev")]
+                (
+                    crate::log_replay::COLUMN_FILES_TYPE.clone(),
+                    column_name!("add.columnFiles"),
+                ),
+                #[cfg(feature = "column-updates-in-dev")]
+                (
+                    crate::log_replay::COLUMN_FILES_TYPE.clone(),
+                    column_name!("remove.columnFiles"),
+                ),
             ];
             let (types, names) = columns.into_iter().unzip();
             (names, types).into()
@@ -768,3 +786,6 @@ impl RowVisitor for IncrementalDedupVisitor<'_, '_> {
 
 #[cfg(all(test, feature = "adaptive-metadata-in-dev"))]
 mod amt_tests;
+
+#[cfg(all(test, feature = "column-updates-in-dev"))]
+mod tests;

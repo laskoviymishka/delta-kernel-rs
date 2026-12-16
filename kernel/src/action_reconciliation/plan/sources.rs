@@ -311,6 +311,7 @@ mod tests {
         // information.
         let plan = MetadataPlanner::new(
             snapshot.log_segment(),
+            snapshot.table_configuration().protocol(),
             actions,
             !snapshot.has_adaptive_metadata(),
         )

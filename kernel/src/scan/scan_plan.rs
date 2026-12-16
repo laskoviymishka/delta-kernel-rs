@@ -61,6 +61,7 @@ impl<'a> MetadataPlanner<'a> {
         let adds_actions = ActionSet::live_adds();
         Ok(Self::new(
             scan.snapshot.log_segment(),
+            scan.snapshot.table_configuration().protocol(),
             adds_actions,
             !scan.snapshot.has_adaptive_metadata(),
         )

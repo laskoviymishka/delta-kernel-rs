@@ -116,7 +116,7 @@ impl RowVisitor for ColumnFileVisitor {
 }
 
 #[cfg(feature = "column-updates-in-dev")]
-fn visit_column_files<'a>(
+pub(crate) fn visit_column_files<'a>(
     row_index: usize,
     getter: &'a dyn GetData<'a>,
 ) -> KernelResult<Option<Vec<ColumnFileDescriptor>>> {

@@ -406,6 +406,41 @@ pub(crate) fn parse_json_batch(json_strings: StringArray) -> Box<dyn EngineData>
         .unwrap()
 }
 
+#[cfg(feature = "column-updates-in-dev")]
+pub(crate) fn column_update_batch(
+    actions: &[(&str, Option<&str>)],
+    owner_first: bool,
+    with_dv: bool,
+) -> Box<dyn EngineData> {
+    let rows = actions.iter().map(|(kind, set_id)| {
+        let mut action = serde_json::json!({
+            "path": "base.parquet", "size": 10, "partitionValues": {},
+            "modificationTime": 0, "dataChange": true, "deletionTimestamp": i64::MAX,
+        });
+        if let Some(location) = set_id {
+            let mut files = vec![
+                serde_json::json!({"fieldIds": [7], "location": "other", "fileSizeInBytes": 4}),
+                serde_json::json!({
+                    "fieldIds": [crate::actions::ROW_COMMIT_VERSION_FIELD_ID],
+                    "location": location, "fileSizeInBytes": 5,
+                }),
+            ];
+            if owner_first {
+                files.reverse();
+            }
+            action["columnFiles"] = files.into();
+        }
+        if with_dv {
+            action["deletionVector"] = serde_json::json!({
+                "storageType": "i", "pathOrInlineDv": "same", "offset": null,
+                "sizeInBytes": 1, "cardinality": 1,
+            });
+        }
+        serde_json::json!({*kind: action}).to_string()
+    });
+    parse_json_batch(StringArray::from_iter_values(rows))
+}
+
 pub(crate) fn action_batch() -> Box<dyn EngineData> {
     let json_strings: StringArray = vec![
         r#"{"add":{"path":"part-00000-fae5310a-a37d-4e51-827b-c3d5516560ca-c000.snappy.parquet","partitionValues":{},"size":635,"modificationTime":1677811178336,"dataChange":true,"stats":"{\"numRecords\":10,\"minValues\":{\"value\":0},\"maxValues\":{\"value\":9},\"nullCount\":{\"value\":0},\"tightBounds\":true}","tags":{"INSERTION_TIME":"1677811178336000","MIN_INSERTION_TIME":"1677811178336000","MAX_INSERTION_TIME":"1677811178336000","OPTIMIZE_TARGET_SIZE":"268435456"}}}"#,

@@ -7,7 +7,7 @@ use crate::action_reconciliation::file_metadata::{
     PARTITION_VALUES_PARSED_FIELD as PARTITION_VALUES_PARSED, STATS_FIELD as STATS,
 };
 use crate::actions::{
-    ADD_FIELD, ADD_NAME, ADD_SCHEMA, Add, NUM_RECORDS, REMOVE_NAME, STATS_PARSED,
+    ADD_FIELD, ADD_NAME, ADD_SCHEMA, Add, NUM_RECORDS, Protocol, REMOVE_NAME, STATS_PARSED,
     get_all_actions_schema,
 };
 use crate::checkpoint::CheckpointInfo;
@@ -39,6 +39,7 @@ const IS_ADD: &str = "is_add";
 #[derive(Clone)]
 pub(crate) struct MetadataPlanner<'a> {
     pub(crate) segment: &'a LogSegment,
+    protocol: &'a Protocol,
     use_compactions: bool,
     prefer_reading_json_over_structured_stats: bool,
     pub(crate) actions: ActionSet,
@@ -64,9 +65,15 @@ enum StatsKind {
 
 impl<'a> MetadataPlanner<'a> {
     /// Binds the source context for one metadata plan. Callers supply resolved metadata schemas.
-    pub(crate) fn new(segment: &'a LogSegment, actions: ActionSet, use_compactions: bool) -> Self {
+    pub(crate) fn new(
+        segment: &'a LogSegment,
+        protocol: &'a Protocol,
+        actions: ActionSet,
+        use_compactions: bool,
+    ) -> Self {
         Self {
             segment,
+            protocol,
             use_compactions,
             prefer_reading_json_over_structured_stats: false,
             actions,
@@ -270,7 +277,7 @@ impl<'a> MetadataPlanner<'a> {
     ) -> KernelResult<PlanBuilder> {
         let (read_schema, current_stats_kind, has_struct_partitions) =
             self.read_schema(source, checkpoint_info)?;
-        let (key_field, key_expr) = self.actions.key(source)?;
+        let (key_field, key_expr) = self.actions.key(source, self.protocol)?;
         let plan = read_source(read_schema)?
             .filter(self.actions.predicate_from_source(source))?
             .project_patch(|patch| {

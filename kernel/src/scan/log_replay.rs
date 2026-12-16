@@ -81,8 +81,7 @@ pub(crate) struct ScanPartitionValuesOptions {
 ///   catches remaining files the columnar pass cannot prune (e.g. null partition values where
 ///   null-safety conservatively keeps them).
 /// - Action Deduplication: Leverages the [`FileActionDeduplicator`] to ensure that for each unique
-///   file (identified by its path and deletion vector unique ID), only the latest valid Add action
-///   is processed.
+///   logical file identity, only the latest valid Add action is processed.
 /// - Parse-error fallback: If transformation and data skipping return [`KernelError::ParseError`],
 ///   deduplicates the raw batch first, then retries transformation and data skipping on the
 ///   surviving actions.
@@ -108,7 +107,7 @@ pub(crate) struct ScanLogReplayProcessor {
     /// remain available internally but are absent from returned `ScanMetadata`.
     stats_output_projection: Option<Arc<dyn ExpressionEvaluator>>,
     state_info: Arc<StateInfo>,
-    /// A set of (data file path, dv_unique_id) pairs that have been seen thus
+    /// A set of logical file identities that have been seen thus
     /// far in the log. This is used to filter out files with Remove actions as
     /// well as duplicate entries in the log.
     seen_file_keys: HashSet<FileActionKey>,
@@ -138,8 +137,13 @@ impl ScanLogReplayProcessor {
 
     // Position of add.defaultRowCommitVersion in getters
     const DEFAULT_ROW_COMMIT_VERSION_INDEX: usize = 7;
-    const REMOVE_PATH_INDEX: usize = 8; // Position of "remove.path" in getters
-    const REMOVE_DV_START_INDEX: usize = 9; // Start position of remove deletion vector columns
+    const ADD_COLUMN_FILES_INDEX: usize = Self::DEFAULT_ROW_COMMIT_VERSION_INDEX + 1;
+    const REMOVE_PATH_INDEX: usize =
+        Self::ADD_COLUMN_FILES_INDEX + cfg!(feature = "column-updates-in-dev") as usize;
+    const REMOVE_DV_START_INDEX: usize = Self::REMOVE_PATH_INDEX + 1;
+    const REMOVE_COLUMN_FILES_INDEX: usize = Self::REMOVE_DV_START_INDEX + 3;
+    const NUM_GETTERS: usize =
+        Self::REMOVE_COLUMN_FILES_INDEX + cfg!(feature = "column-updates-in-dev") as usize;
 
     /// Create a new [`ScanLogReplayProcessor`] instance
     pub(crate) fn new(
@@ -437,6 +441,11 @@ impl<'a, 'seen> AddRemoveDedupVisitor<'a, 'seen> {
         // (checkpoint batch), so do not try to extract remove actions in that case.
         let is_log_batch = self.deduplicator.is_log_batch();
         if !selected {
+            #[cfg(feature = "column-updates-in-dev")]
+            self.deduplicator.extract_column_file_set_id(
+                row,
+                getters[ScanLogReplayProcessor::ADD_COLUMN_FILES_INDEX],
+            )?;
             // Data-skipping predicates keep non-Add rows, so an unselected row is an Add. We
             // don't put it into dedup in favor of performance and memory.
 
@@ -544,10 +553,20 @@ impl RowVisitor for AddRemoveDedupVisitor<'_, '_> {
                 (INTEGER, column_name!("add.deletionVector.offset")),
                 (LONG, column_name!("add.baseRowId")),
                 (LONG, column_name!("add.defaultRowCommitVersion")),
+                #[cfg(feature = "column-updates-in-dev")]
+                (
+                    crate::log_replay::COLUMN_FILES_TYPE.clone(),
+                    column_name!("add.columnFiles"),
+                ),
                 (STRING, column_name!("remove.path")),
                 (STRING, column_name!("remove.deletionVector.storageType")),
                 (STRING, column_name!("remove.deletionVector.pathOrInlineDv")),
                 (INTEGER, column_name!("remove.deletionVector.offset")),
+                #[cfg(feature = "column-updates-in-dev")]
+                (
+                    crate::log_replay::COLUMN_FILES_TYPE.clone(),
+                    column_name!("remove.columnFiles"),
+                ),
             ];
             let (types, names) = types_and_names.into_iter().unzip();
             (names, types).into()
@@ -567,7 +586,11 @@ impl RowVisitor for AddRemoveDedupVisitor<'_, '_> {
         let start = std::time::Instant::now();
 
         let is_log_batch = self.deduplicator.is_log_batch();
-        let expected_getters = if is_log_batch { 12 } else { 8 };
+        let expected_getters = if is_log_batch {
+            ScanLogReplayProcessor::NUM_GETTERS
+        } else {
+            ScanLogReplayProcessor::REMOVE_PATH_INDEX
+        };
         require!(
             getters.len() == expected_getters,
             KernelError::InternalError(format!(
@@ -806,6 +829,9 @@ pub(crate) fn get_scan_metadata_transform_expr() -> ExpressionRef {
                 column_expr_ref!("fileConstantValues.baseRowId"),
                 column_expr_ref!("fileConstantValues.defaultRowCommitVersion"),
                 column_expr_ref!("fileConstantValues.clusteringProvider"),
+                // TODO(#4490): Preserve columnFiles when scan metadata can carry ECU files.
+                #[cfg(feature = "column-updates-in-dev")]
+                Arc::new(null_lit(crate::log_replay::COLUMN_FILES_TYPE.clone())),
             ]),
         )]))
     });
@@ -862,6 +888,10 @@ impl ScanLogReplayProcessor {
             Self::ADD_DV_START_INDEX,
             Self::REMOVE_DV_START_INDEX,
             self.state_info.dv_normalization_root.clone(),
+            #[cfg(feature = "column-updates-in-dev")]
+            Self::ADD_COLUMN_FILES_INDEX,
+            #[cfg(feature = "column-updates-in-dev")]
+            Self::REMOVE_COLUMN_FILES_INDEX,
         );
         let (dedup_selection, row_transform_exprs, active_add_file_sizes) = {
             let mut visitor = AddRemoveDedupVisitor::new(
@@ -1079,6 +1109,186 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "column-updates-in-dev")]
+    #[rstest]
+    #[case::null(None, false)]
+    #[case::empty(Some(0), false)]
+    #[case::no_owner(Some(1), true)]
+    #[case::two_owners(Some(2), true)]
+    fn column_file_identity_validates_owner_count(
+        #[case] descriptor_count: Option<usize>,
+        #[case] invalid: bool,
+        #[values("add", "remove")] action_kind: &str,
+        #[values(false, true)] prune_add: bool,
+    ) -> Result<()> {
+        // GIVEN: null, empty, or malformed column files, with optional stats-based Add pruning.
+        let column_files = descriptor_count.map(|count| {
+            (0..count)
+                .map(|index| {
+                    let field_id = if count == 1 {
+                        7
+                    } else {
+                        crate::actions::ROW_COMMIT_VERSION_FIELD_ID
+                    };
+                    serde_json::json!({
+                        "fieldIds": [field_id], "location": format!("cf{index}"),
+                        "fileSizeInBytes": 5,
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        let row = serde_json::json!({action_kind: {
+            "path": "base.parquet", "size": 10, "partitionValues": {},
+            "modificationTime": 0, "dataChange": true,
+            "columnFiles": column_files,
+            "stats": serde_json::json!({
+                "numRecords": 1, "minValues": {"value": 0},
+                "maxValues": {"value": 0}, "nullCount": {"value": 0},
+            }).to_string(),
+        }});
+        let batch =
+            crate::unit_test_utils::parse_json_batch(StringArray::from(vec![row.to_string()]));
+        let engine = SyncEngine::new();
+        let state = get_state_info(
+            schema_ref! { nullable "value": LONG },
+            vec![],
+            prune_add.then(|| Arc::new(col!("value").gt(lit(0_i64)))),
+            &[],
+            HashMap::new(),
+            vec![],
+        )?;
+        let mut processor = ScanLogReplayProcessor::new(
+            &engine,
+            Arc::new(state),
+            test_checkpoint_info(),
+            ScanStatsOptions::default(),
+            ScanPartitionValuesOptions::default(),
+        )?;
+
+        // WHEN: replay extracts the identity before recording the action.
+        let result = processor.process_actions_batch(ActionsBatch::new(batch, true));
+
+        // THEN: malformed ownership fails even if pruned; valid pruned Adds stay out of dedup.
+        if invalid {
+            let error = result.err().expect("invalid ownership must fail");
+            assert!(
+                matches!(&error, Error::Kernel(source)
+                    if matches!(source.without_backtrace(), KernelError::InvalidStructData(_))),
+                "{error}"
+            );
+            assert!(
+                error.to_string().contains("exactly one descriptor"),
+                "{error}"
+            );
+            assert!(processor.seen_file_keys.is_empty());
+        } else {
+            result?;
+            if prune_add && action_kind == "add" {
+                assert!(processor.seen_file_keys.is_empty());
+            } else {
+                assert_eq!(
+                    processor.seen_file_keys,
+                    HashSet::from([FileActionKey::new("base.parquet", None, None)])
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    #[rstest]
+    fn column_file_identity_cancels_replaced_scan_add(
+        #[values(false, true)] checkpoint: bool,
+        #[values(false, true)] add_first: bool,
+        #[values(false, true)] with_dv: bool,
+    ) -> Result<()> {
+        // GIVEN: cf2 replaces cf1, whose original add is in an older commit or checkpoint.
+        let mut replacement = [("remove", Some("cf1")), ("add", Some("cf2"))];
+        if add_first {
+            replacement.reverse();
+        }
+        let original = [("add", Some("cf1"))];
+        let engine = SyncEngine::new();
+        let state = get_simple_state_info(schema_ref! { nullable "value": LONG }, vec![])?;
+        let mut processor = ScanLogReplayProcessor::new(
+            &engine,
+            Arc::new(state),
+            test_checkpoint_info(),
+            ScanStatsOptions::default(),
+            ScanPartitionValuesOptions::default(),
+        )?;
+
+        // WHEN: replay processes the replacement before the original add.
+        let mut live_set_ids = Vec::new();
+        for (rows, is_log_batch) in [(&replacement[..], true), (&original[..], !checkpoint)] {
+            let batch = crate::unit_test_utils::column_update_batch(rows, false, with_dv);
+            let result = processor.process_actions_batch(ActionsBatch::new(batch, is_log_batch))?;
+            for ((kind, set_id), keep) in rows.iter().zip(result.scan_files.selection_vector()) {
+                if *keep {
+                    assert_eq!(*kind, "add");
+                    live_set_ids.push(*set_id);
+                }
+            }
+        }
+
+        // THEN: only the cf2 identity survives, never the stale cf1 add.
+        assert_eq!(live_set_ids, vec![Some("cf2")]);
+        Ok(())
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    #[rstest]
+    #[case::same_commit(false, false)]
+    #[case::two_commits(true, false)]
+    #[case::checkpoint(true, true)]
+    fn column_file_identity_keeps_scan_add(
+        #[case] split_batches: bool,
+        #[case] checkpoint: bool,
+        #[values(false, true)] add_first: bool,
+        #[values(false, true)] owner_first: bool,
+        #[values(false, true)] with_dv: bool,
+    ) -> Result<()> {
+        // GIVEN: a base removal and ECU add share a path and unchanged DV.
+        let engine = SyncEngine::new();
+        let state = get_simple_state_info(schema_ref! { nullable "value": LONG }, vec![])?;
+        let mut processor = ScanLogReplayProcessor::new(
+            &engine,
+            Arc::new(state),
+            test_checkpoint_info(),
+            ScanStatsOptions::default(),
+            ScanPartitionValuesOptions::default(),
+        )?;
+        let mut rows = [("remove", None), ("add", Some("cf"))];
+        if add_first {
+            rows.reverse();
+        }
+        let batches: Vec<_> = if split_batches {
+            rows.chunks(1).collect()
+        } else {
+            vec![&rows[..]]
+        };
+
+        // WHEN: replay reads the actions together or across commit/checkpoint batches.
+        let mut adds = 0;
+        for (batch_index, rows) in batches.into_iter().enumerate() {
+            let batch = crate::unit_test_utils::column_update_batch(rows, owner_first, with_dv);
+            let result = processor.process_actions_batch(ActionsBatch::new(
+                batch,
+                !(checkpoint && batch_index == 1),
+            ))?;
+            adds += result
+                .scan_files
+                .selection_vector()
+                .iter()
+                .filter(|keep| **keep)
+                .count();
+        }
+
+        // THEN: the base removal cannot cancel the distinct column-file-set identity.
+        assert_eq!(adds, 1);
+        Ok(())
+    }
+
     #[rstest]
     fn partition_cast_reports_only_live_adds(
         #[values(false, true)] is_log_batch: bool,
@@ -1119,7 +1329,7 @@ mod tests {
             // Checkpoint Adds are also deduplicated against newer commits.
             processor
                 .seen_file_keys
-                .insert(FileActionKey::new("part.parquet", None));
+                .insert(FileActionKey::new("part.parquet", None, None));
         }
         actions.push(add);
         let batch = engine

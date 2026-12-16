@@ -974,6 +974,7 @@ static RESTORED_ADD_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
         nullable BASE_ROW_ID_NAME: LONG,
         nullable DEFAULT_ROW_COMMIT_VERSION_NAME: LONG,
         nullable CLUSTERING_PROVIDER_NAME: STRING,
+        ..(Add::to_schema().fields().filter(|field| field.name() == "columnFiles")),
     },
 };
 

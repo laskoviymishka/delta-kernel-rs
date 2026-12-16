@@ -24,7 +24,7 @@ fn incremental_live_adds(
 fn file_keys(paths: &[&str]) -> HashSet<FileActionKey> {
     paths
         .iter()
-        .map(|path| FileActionKey::new(*path, None))
+        .map(|path| FileActionKey::new(*path, None, None))
         .collect()
 }
 

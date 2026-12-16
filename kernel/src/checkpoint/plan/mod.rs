@@ -286,7 +286,7 @@ impl CheckpointWriter {
             .json_synthesis_schema(config)?
             .or_else(|| output_stats_schema.clone());
         Ok(
-            MetadataPlanner::new(segment, actions, /* use_compactions */ false)
+            MetadataPlanner::new(segment, config.protocol(), actions, false)
                 .with_prefer_reading_json_over_structured_stats()
                 .with_stats_schemas(read_stats_schema, output_stats_schema)
                 .with_read_collations(stats.synthesize_json && config.has_collations_feature())

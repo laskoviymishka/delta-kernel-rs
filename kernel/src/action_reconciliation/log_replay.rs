@@ -46,7 +46,7 @@ use crate::{KernelError, KernelResult, KernelResultIterator};
 /// Filters log segment actions for action reconciliation.
 pub(crate) struct ActionReconciliationProcessor {
     /// Tracks file actions that have been seen during log replay to avoid duplicates.
-    /// Contains (data file path, dv_unique_id) pairs as `FileActionKey` instances.
+    /// Uses the full logical file identity, including DV and column-file-set ids.
     seen_file_keys: HashSet<FileActionKey>,
     /// Indicates whether a protocol action has been seen in the log.
     seen_protocol: bool,
@@ -359,6 +359,9 @@ impl GetterColumn {
 
 #[allow(unused)]
 impl ActionReconciliationVisitor<'_> {
+    const NUM_GETTERS: usize =
+        Self::ADD_COLUMN_FILES_INDEX + 2 * cfg!(feature = "column-updates-in-dev") as usize;
+
     // Projected columns in the same order as `selected_column_names_and_types()`.
     // DV columns are defined individually for completeness, even when accessed via a start index.
     const ADD_PATH: GetterColumn = GetterColumn::new(0, "add.path");
@@ -383,6 +386,9 @@ impl ActionReconciliationVisitor<'_> {
     const TXN_LAST_UPDATED: GetterColumn = GetterColumn::new(13, "txn.lastUpdated");
     const DOMAIN_METADATA_DOMAIN: GetterColumn = GetterColumn::new(14, "domainMetadata.domain");
     const DOMAIN_METADATA_REMOVED: GetterColumn = GetterColumn::new(15, "domainMetadata.removed");
+    const ADD_COLUMN_FILES_INDEX: usize = Self::DOMAIN_METADATA_REMOVED.index + 1;
+    #[cfg(feature = "column-updates-in-dev")]
+    const REMOVE_COLUMN_FILES_INDEX: usize = Self::ADD_COLUMN_FILES_INDEX + 1;
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new<'seen>(
@@ -407,6 +413,10 @@ impl ActionReconciliationVisitor<'_> {
                 Self::ADD_DV_STORAGE_TYPE.index,
                 Self::REMOVE_DV_STORAGE_TYPE.index,
                 dv_normalization_root,
+                #[cfg(feature = "column-updates-in-dev")]
+                Self::ADD_COLUMN_FILES_INDEX,
+                #[cfg(feature = "column-updates-in-dev")]
+                Self::REMOVE_COLUMN_FILES_INDEX,
             ),
             selection_vector,
             actions_count: 0,
@@ -684,6 +694,16 @@ impl RowVisitor for ActionReconciliationVisitor<'_> {
                 (LONG, column_name!("txn.lastUpdated")),
                 (STRING, column_name!("domainMetadata.domain")),
                 (BOOLEAN, column_name!("domainMetadata.removed")),
+                #[cfg(feature = "column-updates-in-dev")]
+                (
+                    crate::log_replay::COLUMN_FILES_TYPE.clone(),
+                    column_name!("add.columnFiles"),
+                ),
+                #[cfg(feature = "column-updates-in-dev")]
+                (
+                    crate::log_replay::COLUMN_FILES_TYPE.clone(),
+                    column_name!("remove.columnFiles"),
+                ),
             ];
             let (types, names) = types_and_names.into_iter().unzip();
             (names, types).into()
@@ -693,7 +713,7 @@ impl RowVisitor for ActionReconciliationVisitor<'_> {
 
     fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
         require!(
-            getters.len() == 16,
+            getters.len() == Self::NUM_GETTERS,
             KernelError::InternalError(format!(
                 "Wrong number of visitor getters for ActionReconciliationVisitor: {}",
                 getters.len()
@@ -722,6 +742,79 @@ mod tests {
     fn create_batch(json_strings: Vec<&str>) -> KernelResult<ActionsBatch> {
         let actions = parse_json_batch(StringArray::from(json_strings));
         Ok(ActionsBatch::new(actions, true))
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    #[rstest::rstest]
+    fn column_file_identity_cancels_replaced_reconciled_add(
+        #[values(false, true)] checkpoint: bool,
+        #[values(false, true)] add_first: bool,
+        #[values(false, true)] with_dv: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: cf2 replaces cf1, whose original add is in an older commit or checkpoint.
+        let mut replacement = [("remove", Some("cf1")), ("add", Some("cf2"))];
+        if add_first {
+            replacement.reverse();
+        }
+        let original = [("add", Some("cf1"))];
+        let mut processor = ActionReconciliationProcessor::new(0, None, None);
+
+        // WHEN: reconciliation processes the replacement before the original add.
+        let mut live_set_ids = Vec::new();
+        for (rows, is_log_batch) in [(&replacement[..], true), (&original[..], !checkpoint)] {
+            let batch = crate::unit_test_utils::column_update_batch(rows, false, with_dv);
+            let result = processor.process_actions_batch(ActionsBatch::new(batch, is_log_batch))?;
+            for ((kind, set_id), keep) in rows.iter().zip(result.filtered_data.selection_vector()) {
+                if *keep && *kind == "add" {
+                    live_set_ids.push(*set_id);
+                }
+            }
+        }
+
+        // THEN: only the cf2 identity survives, never the stale cf1 add.
+        assert_eq!(live_set_ids, vec![Some("cf2")]);
+        Ok(())
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    #[rstest::rstest]
+    #[case::same_commit(false, false)]
+    #[case::two_commits(true, false)]
+    #[case::checkpoint(true, true)]
+    fn column_file_identity_keeps_reconciled_actions(
+        #[case] split_batches: bool,
+        #[case] checkpoint: bool,
+        #[values(false, true)] add_first: bool,
+        #[values(None, Some("old-cf"))] old_set_id: Option<&str>,
+        #[values(false, true)] with_dv: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: replacement actions differ only in their column-file-set identity.
+        let mut rows = [("remove", old_set_id), ("add", Some("new-cf"))];
+        if add_first {
+            rows.reverse();
+        }
+        let batches: Vec<_> = if split_batches {
+            rows.chunks(1).collect()
+        } else {
+            vec![&rows[..]]
+        };
+        let mut processor = ActionReconciliationProcessor::new(0, None, None);
+
+        // WHEN: reconciliation reads commit and checkpoint batches newest first.
+        let mut counts = (0, 0);
+        for (batch_index, rows) in batches.into_iter().enumerate() {
+            let batch = crate::unit_test_utils::column_update_batch(rows, false, with_dv);
+            let result = processor.process_actions_batch(ActionsBatch::new(
+                batch,
+                !(checkpoint && batch_index == 1),
+            ))?;
+            counts.0 += result.add_actions_count;
+            counts.1 += result.remove_actions_count;
+        }
+
+        // THEN: both the live add and the distinct tombstone survive.
+        assert_eq!(counts, (1, 1));
+        Ok(())
     }
 
     /// Helper function which applies the [`ActionReconciliationProcessor`] to a set of
@@ -1327,6 +1420,15 @@ mod tests {
         }
 
         impl<'a> GetData<'a> for MockErrorGetData {
+            #[cfg(feature = "column-updates-in-dev")]
+            fn get_struct_list(
+                &'a self,
+                _: usize,
+                _: &str,
+            ) -> KernelResult<Option<crate::engine_data::StructList<'a>>> {
+                Ok(None)
+            }
+
             fn get_str(&'a self, _: usize, field_name: &str) -> KernelResult<Option<&'a str>> {
                 if field_name == self.error_on_field && self.error_type == "str" {
                     Err(KernelError::UnexpectedColumnType(format!(
@@ -1402,13 +1504,13 @@ mod tests {
         )
     }
 
-    /// Helper function to create 14 getters with one specific error getter at the given index
+    /// Creates the projected getters with a specific error getter at the given index.
     fn create_getters_with_error_at_index(
         error_index: usize,
         error_field: &'static str,
         error_type: &'static str,
     ) -> Vec<MockErrorGetData> {
-        (0..16)
+        (0..ActionReconciliationVisitor::NUM_GETTERS)
             .map(|i| {
                 if i == error_index {
                     MockErrorGetData::new(error_field, error_type)
@@ -1428,7 +1530,7 @@ mod tests {
         let mut visitor =
             create_test_visitor(&mut seen_file_keys, &mut seen_txns, &mut seen_domains, None);
         let getter = MockErrorGetData::default();
-        let getters = vec![&getter as &dyn GetData<'_>; 5]; // Wrong count (should be 15)!
+        let getters = vec![&getter as &dyn GetData<'_>; 5]; // Wrong count.
         let result = visitor.visit(1, &getters);
         assert!(result.is_err());
         assert!(
@@ -1497,6 +1599,7 @@ mod tests {
         getters.push(&error_mock);
         getters.push(&domain_default); // domainMetadata.domain
         getters.push(&domain_removed_default); // domainMetadata.removed
+        getters.resize(ActionReconciliationVisitor::NUM_GETTERS, &domain_default);
         let result = visitor.visit(1, &getters);
         assert!(result.is_err());
         let err_str = result.unwrap_err().to_string();
@@ -1514,7 +1617,7 @@ mod tests {
         let error_mock = FlexibleMock {
             error_field: "deletionTimestamp",
         };
-        let defaults2 = (0..9)
+        let defaults2 = (0..ActionReconciliationVisitor::NUM_GETTERS - 7)
             .map(|_| MockErrorGetData::default())
             .collect::<Vec<_>>();
         let mut getters: Vec<&dyn GetData<'_>> =

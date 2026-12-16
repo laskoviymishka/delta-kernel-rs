@@ -1131,7 +1131,7 @@ mod tests {
             // Checkpoint Adds are also deduplicated against newer commits.
             processor
                 .seen_file_keys
-                .insert(FileActionKey::new("part.parquet", None));
+                .insert(FileActionKey::new("part.parquet", None, None));
         }
         actions.push(add);
         let batch = engine

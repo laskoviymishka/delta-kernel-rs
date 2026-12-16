@@ -2637,7 +2637,7 @@ async fn adaptive_metadata_remove_cancels_add_across_dv_storage_types()
         .sum::<KernelResult<_>>()?;
     assert_eq!(live_files, 0, "the 'r' remove should cancel the 'u' add");
 
-    let expected_remove = FileActionKey::new(path, Some(u_dv.unique_id_for(&snapshot)?));
+    let expected_remove = FileActionKey::new(path, Some(u_dv.unique_id_for(&snapshot)?), None);
     let summary = snapshot
         .incremental_scan_builder(version - 1)
         .build(engine.as_ref())?

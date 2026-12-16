@@ -653,6 +653,10 @@ fn process_batch(
         ADD_DV_START_INDEX,
         REMOVE_DV_START_INDEX,
         dv_normalization_root,
+        #[cfg(feature = "column-updates-in-dev")]
+        9,
+        #[cfg(feature = "column-updates-in-dev")]
+        10,
     );
     let mut visitor = IncrementalDedupVisitor {
         deduplicator,
@@ -679,7 +683,7 @@ const ADD_SIZE_INDEX: usize = 1;
 const ADD_DV_START_INDEX: usize = 2; // .storageType, .pathOrInlineDv, .offset
 const REMOVE_PATH_INDEX: usize = 5;
 const REMOVE_DV_START_INDEX: usize = 6; // .storageType, .pathOrInlineDv, .offset
-const NUM_GETTERS: usize = 9; // 5 add + 4 remove columns
+const NUM_GETTERS: usize = 9 + 2 * cfg!(feature = "column-updates-in-dev") as usize;
 
 // We share `FileActionDeduplicator` with the scan path but not `AddRemoveDedupVisitor`:
 // that visitor is wired to scan-only state (`StateInfo`, `ScanMetrics`, per-row transform
@@ -718,6 +722,10 @@ impl RowVisitor for IncrementalDedupVisitor<'_, '_> {
                 (STRING, column_name!("remove.deletionVector.storageType")),
                 (STRING, column_name!("remove.deletionVector.pathOrInlineDv")),
                 (INTEGER, column_name!("remove.deletionVector.offset")),
+                #[cfg(feature = "column-updates-in-dev")]
+                (crate::log_replay::COLUMN_FILES_TYPE.clone(), column_name!("add.columnFiles")),
+                #[cfg(feature = "column-updates-in-dev")]
+                (crate::log_replay::COLUMN_FILES_TYPE.clone(), column_name!("remove.columnFiles")),
             ];
             let (types, names) = columns.into_iter().unzip();
             (names, types).into()

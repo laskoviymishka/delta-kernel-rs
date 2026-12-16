@@ -407,6 +407,10 @@ impl ActionReconciliationVisitor<'_> {
                 Self::ADD_DV_STORAGE_TYPE.index,
                 Self::REMOVE_DV_STORAGE_TYPE.index,
                 dv_normalization_root,
+                #[cfg(feature = "column-updates-in-dev")]
+                16,
+                #[cfg(feature = "column-updates-in-dev")]
+                17,
             ),
             selection_vector,
             actions_count: 0,
@@ -684,6 +688,10 @@ impl RowVisitor for ActionReconciliationVisitor<'_> {
                 (LONG, column_name!("txn.lastUpdated")),
                 (STRING, column_name!("domainMetadata.domain")),
                 (BOOLEAN, column_name!("domainMetadata.removed")),
+                #[cfg(feature = "column-updates-in-dev")]
+                (crate::log_replay::COLUMN_FILES_TYPE.clone(), column_name!("add.columnFiles")),
+                #[cfg(feature = "column-updates-in-dev")]
+                (crate::log_replay::COLUMN_FILES_TYPE.clone(), column_name!("remove.columnFiles")),
             ];
             let (types, names) = types_and_names.into_iter().unzip();
             (names, types).into()
@@ -693,7 +701,7 @@ impl RowVisitor for ActionReconciliationVisitor<'_> {
 
     fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
         require!(
-            getters.len() == 16,
+            getters.len() == 16 + 2 * usize::from(cfg!(feature = "column-updates-in-dev")),
             KernelError::InternalError(format!(
                 "Wrong number of visitor getters for ActionReconciliationVisitor: {}",
                 getters.len()

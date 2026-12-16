@@ -515,19 +515,23 @@ fn string_lists_reject_null_elements_with_hidden_bytes(
 
 #[rstest]
 #[case::flat(execute_rows::<Vec<TestRow>>, Some(empty_batch::<TestRow> as fn() -> _))]
-#[case::integer_list(execute_rows::<Vec<IntegerList>>, None)]
+#[case::integer_list(execute_rows::<Vec<IntegerList>>,
+    cfg!(feature = "column-updates-in-dev").then_some(empty_batch::<IntegerList> as fn() -> _))]
 #[case::nested_list(execute_rows::<Vec<NestedList>>, None)]
 #[case::nested_map(execute_rows::<Vec<NestedMap>>, None)]
 #[case::nullable_list_elements(execute_rows::<Vec<NullableList>>, None)]
 #[case::nullable_struct(execute_rows::<Vec<NestedStruct>>, Some(empty_batch::<NestedStruct> as fn() -> _))]
 #[case::nullable_map_values(execute_rows::<Vec<NullableMap>>, Some(empty_batch::<NullableMap> as fn() -> _))]
-#[case::unsupported_descendant(execute_rows::<Vec<nested::UnsupportedDescendant>>, None)]
+#[case::integer_list_descendant(execute_rows::<Vec<nested::UnsupportedDescendant>>,
+    cfg!(feature = "column-updates-in-dev")
+        .then_some(empty_batch::<nested::UnsupportedDescendant> as fn() -> _))]
 #[case::nested_zero_field_struct(execute_rows::<Vec<NestedEmptyStruct>>, None)]
 fn schema_support_controls_empty_results_and_stream_errors<T: Debug>(
     #[case] convert: fn(Vec<KernelResult<RecordBatch>>) -> KernelResult<Vec<T>>,
     #[case] batch: Option<fn() -> KernelResult<RecordBatch>>,
     #[values(0, 1, 2)] source: usize,
 ) -> KernelResult<()> {
+    // GIVEN: an empty stream, an empty batch, or a source error for each schema contract.
     let batches = match source {
         0 => vec![],
         1 => vec![
@@ -537,7 +541,9 @@ fn schema_support_controls_empty_results_and_stream_errors<T: Debug>(
         ],
         _ => vec![Err(KernelError::generic("schema stream error"))],
     };
+    // WHEN: decoding into the requested typed rows.
     let actual = convert(batches);
+    // THEN: supported schemas preserve emptiness/source errors; others fail before reading.
     if batch.is_some() && source != 2 {
         assert!(actual?.is_empty());
     } else {

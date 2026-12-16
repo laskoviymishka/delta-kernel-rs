@@ -41,6 +41,12 @@ impl<T: TryFromStructRows> RowVisitor for StructVisitor<'_, T> {
 
 enum FieldReader<'a> {
     Leaf(&'a dyn GetData<'a>),
+    #[cfg(feature = "column-updates-in-dev")]
+    StructList {
+        getter: &'a dyn GetData<'a>,
+        schema: SchemaRef,
+        fields: Vec<(&'static StructField, ColumnName)>,
+    },
     Struct {
         schema: SchemaRef,
         fields: Vec<FieldReader<'a>>,
@@ -48,9 +54,34 @@ enum FieldReader<'a> {
     },
 }
 
+#[cfg(feature = "column-updates-in-dev")]
+struct StructListVisitor {
+    field: &'static StructField,
+    values: Vec<Scalar>,
+}
+
+#[cfg(feature = "column-updates-in-dev")]
+impl RowVisitor for StructListVisitor {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        (&[], std::slice::from_ref(self.field.data_type()))
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        let [getter] = getters else {
+            return Err(KernelError::internal_error(
+                "Struct list getter count disagrees with schema",
+            ));
+        };
+        for row in 0..row_count {
+            self.values.push(read_scalar(*getter, row, self.field)?);
+        }
+        Ok(())
+    }
+}
+
 fn read_fields<'a>(
     batch: &dyn EngineData,
-    schema: &'a StructType,
+    schema: &'static StructType,
     path: &mut ColumnName,
     getters: &mut impl Iterator<Item = &'a dyn GetData<'a>>,
 ) -> KernelResult<Vec<FieldReader<'a>>> {
@@ -68,9 +99,23 @@ fn read_fields<'a>(
                     nulls,
                 })
             } else {
-                Ok(FieldReader::Leaf(getters.next().ok_or_else(|| {
-                    KernelError::missing_column("Missing result column getter")
-                })?))
+                let getter = getters
+                    .next()
+                    .ok_or_else(|| KernelError::missing_column("Missing result column getter"))?;
+                #[cfg(feature = "column-updates-in-dev")]
+                if let DataType::Array(array) = field.data_type()
+                    && let DataType::Struct(schema) = array.element_type()
+                {
+                    return Ok(FieldReader::StructList {
+                        getter,
+                        schema: Arc::new(schema.as_ref().clone()),
+                        fields: schema
+                            .fields()
+                            .map(|field| (field, ColumnName::new([field.name().clone()])))
+                            .collect(),
+                    });
+                }
+                Ok(FieldReader::Leaf(getter))
             }
         })
         .collect()
@@ -87,6 +132,55 @@ fn read_struct_row(
         .zip(fields)
         .map(|(field, reader)| match reader {
             FieldReader::Leaf(getter) => read_scalar(*getter, row, field),
+            #[cfg(feature = "column-updates-in-dev")]
+            FieldReader::StructList {
+                getter,
+                schema,
+                fields,
+            } => {
+                let DataType::Array(array) = field.data_type() else {
+                    return Err(KernelError::internal_error(
+                        "Struct list field must be an array",
+                    ));
+                };
+                getter
+                    .get_struct_list(row, field.name())?
+                    .map(|list| {
+                        let mut rows: Vec<Vec<Scalar>> = Vec::new();
+                        for (index, (field, column)) in fields.iter().enumerate() {
+                            let mut visitor = StructListVisitor {
+                                field,
+                                values: Vec::new(),
+                            };
+                            list.visit_with_columns(std::slice::from_ref(column), &mut visitor)?;
+                            if index == 0 {
+                                rows = visitor
+                                    .values
+                                    .into_iter()
+                                    .map(|value| vec![value])
+                                    .collect();
+                            } else {
+                                if rows.len() != visitor.values.len() {
+                                    return Err(KernelError::internal_error(
+                                        "Struct list columns have different lengths",
+                                    ));
+                                }
+                                for (row, value) in rows.iter_mut().zip(visitor.values) {
+                                    row.push(value);
+                                }
+                            }
+                        }
+                        let values = rows
+                            .into_iter()
+                            .map(|values| {
+                                StructData::try_new(schema.clone(), values).map(Scalar::Struct)
+                            })
+                            .collect::<KernelResult<Vec<_>>>()?;
+                        ArrayData::try_new(array.as_ref().clone(), values).map(Scalar::Array)
+                    })
+                    .transpose()
+                    .map(|value| value.unwrap_or_else(|| Scalar::Null(field.data_type().clone())))
+            }
             FieldReader::Struct {
                 schema,
                 fields,
@@ -116,7 +210,27 @@ pub(crate) fn ensure_supported(field: &StructField) -> KernelResult<()> {
         | &DataType::BINARY
         | &DataType::DATE => true,
         DataType::Array(array) => {
-            array.element_type() == &DataType::STRING && !array.contains_null()
+            !array.contains_null()
+                && match array.element_type() {
+                    &DataType::STRING => true,
+                    #[cfg(feature = "column-updates-in-dev")]
+                    &DataType::INTEGER => true,
+                    #[cfg(feature = "column-updates-in-dev")]
+                    DataType::Struct(fields) if fields.num_fields() > 0 => {
+                        if fields.fields().any(|field| {
+                            matches!(field.data_type(), DataType::Struct(_))
+                                || matches!(field.data_type(), DataType::Array(array)
+                                    if array.element_type() != &DataType::STRING
+                                        && array.element_type() != &DataType::INTEGER)
+                        }) {
+                            false
+                        } else {
+                            fields.fields().try_for_each(ensure_supported)?;
+                            true
+                        }
+                    }
+                    _ => false,
+                }
         }
         DataType::Map(map) => {
             map.key_type() == &DataType::STRING && map.value_type() == &DataType::STRING
@@ -174,22 +288,28 @@ fn read_scalar<'a>(
         &DataType::BINARY => getter
             .get_binary(row, name)?
             .map(|value| Scalar::Binary(value.to_vec())),
-        DataType::Array(_) => getter
-            .get_list(row, name)?
-            .map(|list| {
-                list.iter()
-                    .enumerate()
-                    .map(|(index, value)| {
-                        value.map(str::to_owned).ok_or_else(|| {
-                            KernelError::invalid_struct_data(format!(
-                                "String list element at index {index} cannot be null"
-                            ))
+        DataType::Array(array) => match array.element_type() {
+            #[cfg(feature = "column-updates-in-dev")]
+            &DataType::INTEGER => getter
+                .get_int_list(row, name)?
+                .map(|values| Scalar::Array(ArrayData::from(values))),
+            _ => getter
+                .get_list(row, name)?
+                .map(|list| {
+                    list.iter()
+                        .enumerate()
+                        .map(|(index, value)| {
+                            value.map(str::to_owned).ok_or_else(|| {
+                                KernelError::invalid_struct_data(format!(
+                                    "String list element at index {index} cannot be null"
+                                ))
+                            })
                         })
-                    })
-                    .collect::<KernelResult<Vec<_>>>()
-                    .map(|values| Scalar::Array(ArrayData::from(values)))
-            })
-            .transpose()?,
+                        .collect::<KernelResult<Vec<_>>>()
+                        .map(|values| Scalar::Array(ArrayData::from(values)))
+                })
+                .transpose()?,
+        },
         DataType::Map(map_type) => getter.get_map(row, name)?.map(|map| {
             if map_type.value_contains_null() {
                 let mut entries: HashMap<_, _> = map
@@ -218,6 +338,30 @@ fn read_scalar<'a>(
 mod tests {
     use super::*;
     use crate::arrow::array::Date32Array;
+
+    #[cfg(feature = "column-updates-in-dev")]
+    #[rstest::rstest]
+    #[case::nullable_integers(DataType::INTEGER, true)]
+    #[case::nullable_structs(crate::schema::schema! { not_null "id": INTEGER }.into(), true)]
+    #[case::empty_structs(StructType::new_unchecked([]).into(), false)]
+    #[case::nested_structs(crate::schema::schema! {
+        nullable "child": { not_null "id": INTEGER }
+    }.into(), false)]
+    #[case::nested_struct_lists(crate::schema::schema! {
+        not_null "children": (crate::schema::ArrayType::new(
+            crate::schema::schema! { not_null "id": INTEGER }, false))
+    }.into(), false)]
+    fn unsupported_struct_list_shapes(#[case] element_type: DataType, #[case] nullable: bool) {
+        // GIVEN: an array with an unsupported element shape or nullable elements.
+        let field = StructField::nullable(
+            "items",
+            crate::schema::ArrayType::new(element_type, nullable),
+        );
+        // WHEN: validating the typed result schema.
+        let result = ensure_supported(&field);
+        // THEN: unsupported shapes fail before consuming any rows.
+        crate::unit_test_utils::assert_result_error_with_message(result, "unsupported type");
+    }
 
     #[test]
     fn dates_preserve_values_and_nulls() -> KernelResult<()> {

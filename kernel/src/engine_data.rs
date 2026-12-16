@@ -253,6 +253,16 @@ impl<'a> StructList<'a> {
         self.list
             .visit_elems_of_row(self.row_index, column_names, visitor)
     }
+
+    #[cfg(all(feature = "column-updates-in-dev", feature = "declarative-plans"))]
+    pub(crate) fn visit_with_columns(
+        &self,
+        column_names: &[ColumnName],
+        visitor: &mut dyn RowVisitor,
+    ) -> KernelResult<()> {
+        self.list
+            .visit_elems_of_row(self.row_index, column_names, visitor)
+    }
 }
 
 macro_rules! impl_default_get {
@@ -274,6 +284,18 @@ macro_rules! impl_default_get {
 ///
 /// All methods return `Ok(None)` when the row's value is null.
 pub trait GetData<'a> {
+    /// Materializes an integer list, rejecting null elements. Returns None for a null list.
+    #[cfg(feature = "column-updates-in-dev")]
+    fn get_int_list(
+        &'a self,
+        _row_index: usize,
+        field_name: &str,
+    ) -> KernelResult<Option<Vec<i32>>> {
+        Err(KernelError::unexpected_column_type(format!(
+            "{field_name} is not an integer list"
+        )))
+    }
+
     impl_default_get!(
         (get_bool, bool),
         (get_byte, i8),
@@ -304,6 +326,15 @@ macro_rules! impl_null_get {
 }
 
 impl<'a> GetData<'a> for () {
+    #[cfg(feature = "column-updates-in-dev")]
+    fn get_int_list(
+        &'a self,
+        _row_index: usize,
+        _field_name: &str,
+    ) -> KernelResult<Option<Vec<i32>>> {
+        Ok(None)
+    }
+
     impl_null_get!(
         (get_bool, bool),
         (get_byte, i8),
@@ -689,6 +720,20 @@ mod tests {
         DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
     };
     use crate::engine::arrow_data::ArrowEngineData;
+
+    #[test]
+    fn row_visitor_selection_outlives_visitor() {
+        // GIVEN: a visitor selected through the public trait interface.
+        let visitor: Box<dyn RowVisitor> =
+            Box::new(crate::actions::visitors::AddVisitor::default());
+        // WHEN: retaining its selection after dropping the visitor.
+        let (names, types): (&'static [ColumnName], &'static [DataType]) =
+            visitor.selected_column_names_and_types();
+        drop(visitor);
+        // THEN: the selection remains usable with or without experimental features.
+        assert!(!names.is_empty());
+        assert_eq!(names.len(), types.len());
+    }
 
     fn get_engine_data(rows: usize) -> Box<dyn EngineData> {
         let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(

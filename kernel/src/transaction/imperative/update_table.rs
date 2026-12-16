@@ -9,13 +9,18 @@ use tracing::instrument;
 use super::{Imperative, Transaction, UpdateTable};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::BackReference;
+#[cfg(feature = "column-updates-in-dev")]
+use crate::actions::ColumnFileDescriptor;
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::{LOG_ADD_SCHEMA, NUM_RECORDS, TIGHT_BOUNDS};
 use crate::engine_data::{
     FilteredEngineData, FilteredRowVisitor, GetData, RowIndexIterator, TypedGetData,
 };
 use crate::error::KernelError;
-#[cfg(feature = "adaptive-metadata-in-dev")]
+#[cfg(any(
+    feature = "adaptive-metadata-in-dev",
+    feature = "column-updates-in-dev"
+))]
 use crate::expressions::null_lit;
 use crate::expressions::{
     ArrayData, ColumnName, ExpressionStructPatchBuilder, Scalar, StructData, col, column_name, lit,
@@ -425,7 +430,13 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             get_scan_metadata_transform_expr(),
             nullable_restored_add_schema().clone().into(),
         )?;
-        #[cfg_attr(not(feature = "adaptive-metadata-in-dev"), allow(unused_mut))]
+        #[cfg_attr(
+            not(any(
+                feature = "adaptive-metadata-in-dev",
+                feature = "column-updates-in-dev"
+            )),
+            allow(unused_mut)
+        )]
         // The written add takes the transaction's `data_change`, not the scan row's stored value.
         let mut add_patch = ExpressionStructPatchBuilder::new_nested(["add"])
             .replace("dataChange", lit(self.data_change));
@@ -434,6 +445,16 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         #[cfg(feature = "adaptive-metadata-in-dev")]
         {
             add_patch = add_patch.append(null_lit(BackReference::to_schema()));
+        }
+        #[cfg(feature = "column-updates-in-dev")]
+        {
+            // TODO(#4490): preserve column-file metadata when ECU writes are supported.
+            add_patch = add_patch
+                .append(null_lit(ArrayType::new(
+                    ColumnFileDescriptor::to_schema(),
+                    false,
+                )))
+                .append(null_lit(DataType::LONG));
         }
         let with_data_change_patch = Expression::struct_patch(add_patch)?;
         let with_data_change_expr = Arc::new(Expression::struct_from([with_data_change_patch]));

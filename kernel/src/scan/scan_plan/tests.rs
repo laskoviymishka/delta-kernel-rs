@@ -640,6 +640,11 @@ fn declarative_metadata_has_exact_leaf_schema_across_output_options(
             expected.push("add.backReference.manifest".to_string());
             expected.push("add.backReference.pos".to_string());
         }
+        #[cfg(feature = "column-updates-in-dev")]
+        {
+            expected.push("add.columnFiles".to_string());
+            expected.push("add.fileCommitVersion".to_string());
+        }
         expected.sort_unstable();
         assert_eq!(leaf_paths(&actual), expected);
         Ok(())

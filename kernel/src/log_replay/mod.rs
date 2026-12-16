@@ -83,6 +83,23 @@ pub(crate) static COLUMN_FILES_TYPE: std::sync::LazyLock<crate::schema::DataType
         crate::schema::ArrayType::new(ColumnFileDescriptor::to_schema(), false).into()
     });
 
+/// Identifies a nonempty column-file set by its unique row-commit-version owner.
+#[cfg(feature = "column-updates-in-dev")]
+pub(crate) fn column_file_set_id(files: &[ColumnFileDescriptor]) -> KernelResult<Option<&str>> {
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let mut owners = files
+        .iter()
+        .filter(|file| file.field_ids.contains(&ROW_COMMIT_VERSION_FIELD_ID));
+    match (owners.next(), owners.next()) {
+        (Some(owner), None) => Ok(Some(&owner.location)),
+        _ => Err(crate::KernelError::invalid_struct_data(
+            "columnFiles must have exactly one descriptor owning field id 2147483539",
+        )),
+    }
+}
+
 /// Information we want to return to the add-dedup about file related actions
 pub(crate) struct FileActionInfo {
     /// The logical file identity, including DV and column-file-set ids.
@@ -266,18 +283,7 @@ impl<'seen> FileActionDeduplicator<'seen> {
         getter: &'a dyn GetData<'a>,
     ) -> KernelResult<Option<String>> {
         let files = visit_column_files(row_index, getter)?.unwrap_or_default();
-        if files.is_empty() {
-            return Ok(None);
-        }
-        let mut owners = files
-            .into_iter()
-            .filter(|file| file.field_ids.contains(&ROW_COMMIT_VERSION_FIELD_ID));
-        match (owners.next(), owners.next()) {
-            (Some(owner), None) => Ok(Some(owner.location)),
-            _ => Err(crate::KernelError::invalid_struct_data(
-                "columnFiles must have exactly one descriptor owning field id 2147483539",
-            )),
-        }
+        Ok(column_file_set_id(&files)?.map(str::to_owned))
     }
 
     /// Extracts the deletion vector unique ID if it exists.

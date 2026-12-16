@@ -21,6 +21,8 @@ use std::{iter, slice};
 use bytes::Bytes;
 use url::Url;
 
+#[cfg(feature = "column-updates-in-dev")]
+use crate::actions::ColumnFileDescriptor;
 use crate::actions::{ADD_NAME, ADD_SCHEMA, CheckpointAction, STATS_PARSED};
 use crate::amt_path_util::{amt_location_to_add_path, amt_manifest_filemeta};
 use crate::cancellation::CancellationTokenRef;
@@ -39,6 +41,8 @@ use crate::content_tree::{
     TRACKING, TRACKING_COLUMNS, TRACKING_STATUS, TrackingInfo, TrackingStatus,
     struct_expr_from_schema,
 };
+#[cfg(feature = "column-updates-in-dev")]
+use crate::content_tree::{FIELD_IDS, FILE_SEQUENCE_NUMBER, KEY_METADATA};
 use crate::engine_data::{
     EngineData, FilteredEngineData, GetData, RowVisitor, StructList, TypedGetData as _,
 };
@@ -46,6 +50,8 @@ use crate::expressions::{
     ArrayData, ColumnName, Expression, ExpressionRef, ExpressionStructPatchBuilder, MapData,
     Predicate, PredicateRef, Scalar, col, expr, lit, null_lit,
 };
+#[cfg(feature = "column-updates-in-dev")]
+use crate::log_replay::{COLUMN_FILES_TYPE, column_file_set_id};
 use crate::scan::data_skipping::DataSkippingFilter;
 use crate::scan::log_replay::{
     BASE_ROW_ID_NAME, CLUSTERING_PROVIDER_NAME, DATA_CHANGE_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME,
@@ -495,6 +501,8 @@ struct AddFieldSources {
     base_row_id: Expression,
     /// Expression producing `Add.defaultRowCommitVersion`.
     default_row_commit_version: Expression,
+    #[cfg(feature = "column-updates-in-dev")]
+    file_commit_version: Expression,
     /// Columns the caller of [`EntryConverter::convert`] supplies for the expressions above.
     helpers: SchemaRef,
     /// Whether an entry is removed, becoming the [`REMOVED_COLUMN`] value.
@@ -508,6 +516,8 @@ impl AddFieldSources {
         Self {
             base_row_id: Expression::column([TRACKING, FIRST_ROW_ID]),
             default_row_commit_version: Expression::column([TRACKING, SEQUENCE_NUMBER]),
+            #[cfg(feature = "column-updates-in-dev")]
+            file_commit_version: col!(TRACKING, FILE_SEQUENCE_NUMBER),
             helpers: Arc::new(StructType::new_unchecked([])),
             removed: Predicate::FALSE,
         }
@@ -530,15 +540,19 @@ static FIRST_ROW_ID_HELPER_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
 /// RFC 2396 form `Add.path` uses, or null when encoding leaves it unchanged.
 const ENCODED_PATH_HELPER: &str = "_encodedPath";
 
+#[cfg(feature = "column-updates-in-dev")]
+const COLUMN_FILES_HELPER: &str = "_columnFiles";
+
 /// Helper columns [`EntryConverter::convert`] appends to every entry batch after the caller's: the
-/// [`ADD_DV_HELPER_SCHEMA`] columns followed by [`ENCODED_PATH_HELPER`].
+/// deletion-vector columns, encoded paths, and gated column-file descriptors.
 static ADD_HELPER_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     schema_with(
         &ADD_DV_HELPER_SCHEMA,
-        [&StructType::new_unchecked([StructField::nullable(
-            ENCODED_PATH_HELPER,
-            DataType::STRING,
-        )])],
+        [&StructType::new_unchecked([
+            StructField::nullable(ENCODED_PATH_HELPER, DataType::STRING),
+            #[cfg(feature = "column-updates-in-dev")]
+            StructField::nullable(COLUMN_FILES_HELPER, COLUMN_FILES_TYPE.clone()),
+        ])],
     )
 });
 
@@ -585,7 +599,7 @@ impl EntryConverter {
     /// # Errors
     /// Returns an error if an entry carries an unknown content-type or tracking-status value, if a
     /// delete manifest entry is live, if a selected (live `Data`) entry is not Parquet, has a
-    /// non-zero partition spec id, carries column files, a `modified_snapshot_id`, or a deletion
+    /// non-zero partition spec id, carries an unsupported modification or a deletion
     /// vector with no `Add` equivalent, if a selected entry's `location` cannot be encoded as an
     /// `Add.path` (see [`amt_location_to_add_path`]), or if an evaluator fails to evaluate.
     fn convert(
@@ -600,12 +614,19 @@ impl EntryConverter {
             selection: Vec::new(),
             deletion_vectors: AddDeletionVectorColumns::default(),
             encoded_paths: Vec::new(),
+            #[cfg(feature = "column-updates-in-dev")]
+            column_files: Vec::new(),
         };
         visitor.visit_rows_of(with_selected.as_ref())?;
         columns.extend(visitor.deletion_vectors.into_columns()?);
         columns.push(ArrayData::try_new(
             ArrayType::new(DataType::STRING, true),
             visitor.encoded_paths,
+        )?);
+        #[cfg(feature = "column-updates-in-dev")]
+        columns.push(ArrayData::try_new(
+            ArrayType::new(COLUMN_FILES_TYPE.clone(), true),
+            visitor.column_files,
         )?);
         let augmented = with_selected.append_columns(self.helper_schema.clone(), columns)?;
         let actions = self.evaluator.evaluate(augmented.as_ref()).map_err(|e| {
@@ -674,12 +695,20 @@ impl LeafReadContext {
             })
         };
         let parent_sequence_number = require(parent.sequence_number, SEQUENCE_NUMBER)?;
+        #[cfg(feature = "column-updates-in-dev")]
+        let parent_file_sequence_number =
+            require(parent.file_sequence_number, FILE_SEQUENCE_NUMBER)?;
         let next_first_row_id = require(parent.first_row_id, FIRST_ROW_ID)?;
         let sources = AddFieldSources {
             base_row_id: Expression::column([FIRST_ROW_ID_HELPER]),
             default_row_commit_version: expr!(coalesce(
                 path(TRACKING, SEQUENCE_NUMBER),
                 lit(parent_sequence_number),
+            )),
+            #[cfg(feature = "column-updates-in-dev")]
+            file_commit_version: expr!(coalesce(
+                path(TRACKING, FILE_SEQUENCE_NUMBER),
+                lit(parent_file_sequence_number),
             )),
             helpers: FIRST_ROW_ID_HELPER_SCHEMA.clone(),
             removed,
@@ -1014,6 +1043,10 @@ fn build_entry_to_add_expression(
             n if n == DELETION_VECTOR_NAME => add_deletion_vector_expression(),
             n if n == BASE_ROW_ID_NAME => sources.base_row_id.clone(),
             n if n == DEFAULT_ROW_COMMIT_VERSION_NAME => sources.default_row_commit_version.clone(),
+            #[cfg(feature = "column-updates-in-dev")]
+            "fileCommitVersion" => sources.file_commit_version.clone(),
+            #[cfg(feature = "column-updates-in-dev")]
+            "columnFiles" => col!(COLUMN_FILES_HELPER),
             n if n == STATS_PARSED => ctx.stats.as_ref()?.expression.as_ref().clone(),
             n if n == CLUSTERING_PROVIDER_NAME => ctx.file_metadata.clustering_provider.clone(),
             _ => return None,
@@ -1049,7 +1082,7 @@ fn partition_values_map_type() -> KernelResult<MapType> {
 /// - an entry with an unknown content-type or tracking-status value;
 /// - a live delete manifest entry, since dropping it would read the rows it deletes back as live;
 /// - a selected entry that is not Parquet or has a non-zero partition spec id;
-/// - a selected entry that carries column files, whose updated values a plain `Add` would drop;
+/// - a selected entry with column files when column-update support is disabled;
 /// - a selected entry whose deletion vector has no
 ///   [`DeletionVectorDescriptor`](crate::actions::deletion_vector::DeletionVectorDescriptor)
 ///   equivalent.
@@ -1063,6 +1096,8 @@ struct AddSelectionVisitor {
     /// selected entry's deletion vector is kept.
     deletion_vectors: AddDeletionVectorColumns,
     encoded_paths: Vec<Scalar>,
+    #[cfg(feature = "column-updates-in-dev")]
+    column_files: Vec<Scalar>,
 }
 
 /// Index of the first [`DV_INFO_COLUMNS`] getter in [`AddSelectionVisitor`]'s getters, which end
@@ -1116,6 +1151,12 @@ impl RowVisitor for AddSelectionVisitor {
             // name.
             let selected: bool = getters[7].get(row, SELECTED_COLUMN)?;
             self.selection.push(selected);
+            #[cfg(feature = "column-updates-in-dev")]
+            self.column_files.push(if selected {
+                translate_column_files(getters[6].get_struct_list(row, COLUMN_FILES)?)?
+            } else {
+                Scalar::Null(COLUMN_FILES_TYPE.clone())
+            });
             let encoded_path = if selected {
                 check_selected_entry(row, location, getters, &mut self.deletion_vectors)?;
                 match amt_location_to_add_path(location)? {
@@ -1236,17 +1277,76 @@ fn check_selected_entry<'a>(
              unrecognized modification (entry '{location}' has non-null '{field}')"
         ))
     };
-    if has_column_files(getters[6].get_struct_list(row, COLUMN_FILES)?)? {
+    let has_column_files = has_column_files(getters[6].get_struct_list(row, COLUMN_FILES)?)?;
+    // TODO(#4490): Keep column updates opt-in until physical scan support is complete.
+    if has_column_files && !cfg!(feature = "column-updates-in-dev") {
         return Err(unsupported_modification(COLUMN_FILES));
     }
-    // A modification is the only reason to set `modified_snapshot_id`, and a deletion vector is the
-    // only one this path recognizes, so a DV-less entry carrying one has an unrecognized
-    // modification.
     let modified_snapshot_id: Option<i64> = getters[5].get_opt(row, MODIFIED_SNAPSHOT_ID)?;
-    if modified_snapshot_id.is_some() && !has_deletion_vector {
+    let recognized =
+        has_deletion_vector || (cfg!(feature = "column-updates-in-dev") && has_column_files);
+    if modified_snapshot_id.is_some() && !recognized {
         return Err(unsupported_modification(MODIFIED_SNAPSHOT_ID));
     }
     Ok(())
+}
+
+#[cfg(feature = "column-updates-in-dev")]
+fn translate_column_files(column_files: Option<StructList<'_>>) -> KernelResult<Scalar> {
+    let Some(column_files) = column_files else {
+        return Ok(Scalar::Null(COLUMN_FILES_TYPE.clone()));
+    };
+    let mut visitor = ColumnFileMapper::default();
+    column_files.visit_with(&mut visitor)?;
+    column_file_set_id(&visitor.files)?;
+    Ok(Scalar::Array(ArrayData::try_new(
+        ArrayType::new(ColumnFileDescriptor::to_schema(), false),
+        visitor
+            .files
+            .into_iter()
+            .map(|file| Scalar::Struct(file.into())),
+    )?))
+}
+
+#[cfg(feature = "column-updates-in-dev")]
+#[derive(Default)]
+struct ColumnFileMapper {
+    files: Vec<ColumnFileDescriptor>,
+}
+
+#[cfg(feature = "column-updates-in-dev")]
+impl RowVisitor for ColumnFileMapper {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        static COLUMNS: LazyLock<ColumnNamesAndTypes> =
+            LazyLock::new(|| ColumnFile::to_schema().leaves(None));
+        COLUMNS.as_ref()
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        for row in 0..row_count {
+            let location: &str = getters[0].get(row, LOCATION)?;
+            let file_format: &str = getters[2].get(row, FILE_FORMAT)?;
+            if !file_format.eq_ignore_ascii_case(DataFileFormat::Parquet.name()) {
+                return Err(KernelError::unsupported(format!(
+                    "AMT column file '{location}' has unsupported file format '{file_format}'"
+                )));
+            }
+            let key_metadata: Option<&[u8]> = getters[4].get_opt(row, KEY_METADATA)?;
+            if key_metadata.is_some() {
+                return Err(KernelError::unsupported(format!(
+                    "AMT column file '{location}' has non-null '{KEY_METADATA}'"
+                )));
+            }
+            self.files.push(ColumnFileDescriptor {
+                field_ids: getters[1]
+                    .get_int_list(row, FIELD_IDS)?
+                    .ok_or_else(|| KernelError::missing_data(FIELD_IDS))?,
+                location: amt_location_to_add_path(location)?.into_owned(),
+                file_size_in_bytes: getters[3].get(row, FILE_SIZE_IN_BYTES)?,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Whether `column_files` holds at least one column file: an empty list carries no column updates.
@@ -1310,6 +1410,10 @@ impl RowVisitor for LeafEntryVisitor {
                     ColumnName::new([TRACKING, SEQUENCE_NUMBER]),
                     ColumnName::new([CONTENT_TYPE]),
                     ColumnName::new([LOCATION]),
+                    #[cfg(feature = "column-updates-in-dev")]
+                    ColumnName::new([TRACKING, FILE_SEQUENCE_NUMBER]),
+                    #[cfg(feature = "column-updates-in-dev")]
+                    ColumnName::new([COLUMN_FILES]),
                 ],
                 vec![
                     DataType::LONG,
@@ -1318,6 +1422,10 @@ impl RowVisitor for LeafEntryVisitor {
                     DataType::LONG,
                     DataType::INTEGER,
                     DataType::STRING,
+                    #[cfg(feature = "column-updates-in-dev")]
+                    DataType::LONG,
+                    #[cfg(feature = "column-updates-in-dev")]
+                    ArrayType::new(ColumnFile::to_schema(), false).into(),
                 ],
             )
                 .into()
@@ -1338,13 +1446,26 @@ impl RowVisitor for LeafEntryVisitor {
                 )));
             }
             let status = TrackingStatus::try_from_repr(getters[2].get(row, TRACKING_STATUS)?)?;
-            // Only `Added` entries inherit `sequence_number`, so a live non-`Added` entry without
-            // one is malformed even if the manifest deletion vector removes it.
             let sequence_number: Option<i64> = getters[3].get_opt(row, SEQUENCE_NUMBER)?;
-            if status.is_live() && status != TrackingStatus::Added && sequence_number.is_none() {
+            let inherits_sequence = status == TrackingStatus::Added;
+            #[cfg(feature = "column-updates-in-dev")]
+            let inherits_sequence = inherits_sequence
+                || (status == TrackingStatus::Modified
+                    && has_column_files(getters[7].get_struct_list(row, COLUMN_FILES)?)?);
+            if status.is_live() && !inherits_sequence && sequence_number.is_none() {
                 return Err(KernelError::missing_data(format!(
                     "AMT content-tree live non-Added leaf entry has a null '{SEQUENCE_NUMBER}'"
                 )));
+            }
+            #[cfg(feature = "column-updates-in-dev")]
+            if status.is_live() && status != TrackingStatus::Added {
+                let file_sequence: Option<i64> = getters[6].get_opt(row, FILE_SEQUENCE_NUMBER)?;
+                if file_sequence.is_none() {
+                    return Err(KernelError::missing_data(format!(
+                        "AMT content-tree live non-Added leaf entry has a null \
+                         '{FILE_SEQUENCE_NUMBER}'"
+                    )));
+                }
             }
             // Unlike `sequence_number`, a null `first_row_id` is inherited by every live entry, so
             // an `Existing` file of an upgraded table is assigned row IDs. Assignment runs before
@@ -1534,7 +1655,7 @@ mod tests {
     fn test_column_file() -> ColumnFile {
         ColumnFile {
             location: "cols.parquet".to_string(),
-            field_ids: vec![1],
+            field_ids: vec![1, 2147483539],
             file_format: DataFileFormat::Parquet,
             file_size_in_bytes: 1,
             key_metadata: None,
@@ -1568,7 +1689,7 @@ mod tests {
                 #[cfg(feature = "column-updates-in-dev")]
                 null_of("columnFiles"),
                 #[cfg(feature = "column-updates-in-dev")]
-                null_of("fileCommitVersion"),
+                Scalar::Long(commit_version),
             ],
         )
         .unwrap()
@@ -3028,6 +3149,240 @@ mod tests {
     }
 
     #[rstest]
+    fn amt_column_files_are_gated(
+        #[values(false, true)] leaf: bool,
+        #[values(false, true)] deletion_vector: bool,
+        #[values(false, true)] owner_first: bool,
+    ) {
+        // GIVEN: a modified data entry with distinct logical and physical commit versions.
+        let engine = SyncEngine::new();
+        let mut entry = added_data_entry("base.parquet", 12, 3, 100, 9);
+        entry.tracking.status = TrackingStatus::Modified;
+        entry.tracking.file_sequence_number = Some(4);
+        entry.tracking.modified_snapshot_id = Some(11);
+        entry.deletion_vector = deletion_vector.then(test_dv_info);
+        let mut owner = test_column_file();
+        owner.location = "columns/a b%20.parquet".into();
+        owner.file_size_in_bytes = 123;
+        let other = ColumnFile {
+            location: "s3://bucket/columns/c d.parquet".into(),
+            field_ids: vec![2],
+            file_size_in_bytes: 456,
+            ..test_column_file()
+        };
+        let mut files = vec![owner, other];
+        if !owner_first {
+            files.reverse();
+        }
+        entry.column_files = Some(files);
+
+        // WHEN: the root or leaf converter translates the entry to an Add.
+        let result = if leaf {
+            leaf_ctx(&engine, Predicate::FALSE)
+                .convert_leaf_entries_to_add_actions(leaf_batch(&engine, &[entry], 0).as_ref())
+        } else {
+            convert(&[entry])
+        };
+
+        // THEN: only ECU-enabled builds preserve descriptors and both independent sequences.
+        #[cfg(not(feature = "column-updates-in-dev"))]
+        assert_result_error_with_message(result, "has non-null 'column_files'");
+        #[cfg(feature = "column-updates-in-dev")]
+        {
+            let batch = filtered_to_batch(result.unwrap());
+            let mut visitor = AddVisitor::default();
+            visitor.visit_rows_of(batch.as_ref()).unwrap();
+            let add = &visitor.adds[0];
+            assert_eq!(add.default_row_commit_version, Some(9));
+            assert_eq!(add.file_commit_version, Some(4));
+            assert_eq!(add.deletion_vector.is_some(), deletion_vector);
+            let files = add.column_files.as_ref().unwrap();
+            let owner = &files[usize::from(!owner_first)];
+            assert_eq!(owner.field_ids, [1, 2147483539]);
+            assert_eq!(owner.location, "columns/a%20b%2520.parquet");
+            assert_eq!(owner.file_size_in_bytes, 123);
+            let other = &files[usize::from(owner_first)];
+            assert_eq!(other.field_ids, [2]);
+            assert_eq!(other.location, "s3://bucket/columns/c%20d.parquet");
+            assert_eq!(other.file_size_in_bytes, 456);
+        }
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    #[rstest]
+    #[case::zero_owners(vec![vec![1]])]
+    #[case::two_owners(vec![vec![2147483539], vec![2, 2147483539]])]
+    fn amt_column_files_reject_invalid_ownership(
+        #[case] fields: Vec<Vec<i32>>,
+        #[values(false, true)] leaf: bool,
+    ) {
+        // GIVEN: column files that cannot identify one row-commit-version owner.
+        let engine = SyncEngine::new();
+        let mut entry = added_data_entry("base.parquet", 12, 3, 100, 9);
+        entry.column_files = Some(
+            fields
+                .into_iter()
+                .map(|field_ids| ColumnFile {
+                    field_ids,
+                    ..test_column_file()
+                })
+                .collect(),
+        );
+
+        // WHEN: the metadata translator reads the live entry, before any replay deduplication.
+        let result = if leaf {
+            leaf_ctx(&engine, Predicate::FALSE)
+                .convert_leaf_entries_to_add_actions(leaf_batch(&engine, &[entry], 0).as_ref())
+        } else {
+            convert(&[entry])
+        };
+
+        // THEN: it uses PR3's invalid-struct-data error, not an unsupported-feature error.
+        assert!(matches!(result, Err(KernelError::InvalidStructData(_))));
+        assert_result_error_with_message(
+            result,
+            "columnFiles must have exactly one descriptor owning field id 2147483539",
+        );
+    }
+
+    #[rstest]
+    #[case::orc(FILE_FORMAT, Scalar::from("orc"), "file format 'orc'")]
+    #[case::encrypted("key_metadata", Scalar::Binary(vec![1]), "key_metadata")]
+    fn amt_column_files_reject_unsupported_metadata(
+        #[case] field: &str,
+        #[case] value: Scalar,
+        #[case] message: &str,
+    ) {
+        // GIVEN: a column descriptor with an unsupported format or encryption metadata.
+        let entry: StructData = added_data_entry("base.parquet", 12, 3, 100, 9).into();
+        let file = with_field(&test_column_file().into(), &[field], value);
+        let files = ArrayData::try_new(
+            ArrayType::new(ColumnFile::to_schema(), false),
+            [Scalar::Struct(file)],
+        )
+        .unwrap();
+        let entry = with_field(&entry, &[COLUMN_FILES], Scalar::Array(files));
+
+        // WHEN: the root converter reads the live entry.
+        let result = convert_struct(entry);
+
+        // THEN: no build accepts an unreadable descriptor.
+        #[cfg(feature = "column-updates-in-dev")]
+        assert_result_error_with_message(result, message);
+        #[cfg(not(feature = "column-updates-in-dev"))]
+        {
+            let _ = message;
+            assert_result_error_with_message(result, "has non-null 'column_files'");
+        }
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    #[rstest]
+    fn amt_column_files_inherit_only_added_file_sequence(
+        #[values(
+            TrackingStatus::Added,
+            TrackingStatus::Existing,
+            TrackingStatus::Modified
+        )]
+        status: TrackingStatus,
+        #[values(None, Some(3))] file_sequence: Option<i64>,
+    ) {
+        // GIVEN: a leaf whose parent has a different file sequence from its data sequence.
+        let engine = SyncEngine::new();
+        let parent = parent_tracking(Some(7), Some(9), Some(4), Some(100));
+        let mut ctx = LeafReadContext::new(
+            &engine,
+            &parent,
+            Predicate::FALSE,
+            &leaf_schema(),
+            &read_ctx(),
+        )
+        .unwrap();
+        let mut entry = added_data_entry("base.parquet", 12, 3, 100, 8);
+        entry.tracking.status = status;
+        entry.tracking.file_sequence_number = file_sequence;
+        if status == TrackingStatus::Added {
+            entry.tracking.sequence_number = None;
+        }
+        entry.column_files = Some(vec![test_column_file()]);
+
+        // WHEN: the leaf entry is translated.
+        let result =
+            ctx.convert_leaf_entries_to_add_actions(leaf_batch(&engine, &[entry], 0).as_ref());
+
+        // THEN: only Added entries may inherit a missing physical file sequence.
+        if status != TrackingStatus::Added && file_sequence.is_none() {
+            assert_result_error_with_message(result, "file_sequence_number");
+        } else {
+            let batch = filtered_to_batch(result.unwrap());
+            let mut visitor = AddVisitor::default();
+            visitor.visit_rows_of(batch.as_ref()).unwrap();
+            let add = &visitor.adds[0];
+            assert_eq!(add.file_commit_version, file_sequence.or(Some(4)));
+            assert_eq!(
+                add.default_row_commit_version,
+                Some(if status == TrackingStatus::Added {
+                    9
+                } else {
+                    8
+                })
+            );
+        }
+    }
+
+    #[rstest]
+    fn amt_column_files_read_across_manifest_batches(
+        #[values(ReadShape::AsIs, ReadShape::Split)] shape: ReadShape,
+        #[values(false, true)] modified_leaf: bool,
+    ) {
+        // GIVEN: column updates in both the root and a leaf, with independent file sequences.
+        let engine = shaped_engine(shape);
+        let mut root = added_data_entry("root.parquet", 12, 3, 0, 9);
+        root.tracking.file_sequence_number = Some(4);
+        root.column_files = Some(vec![test_column_file()]);
+        let mut entry = leaf_entry("leaf.parquet", 13, 3, None, None, None);
+        entry.column_files = Some(vec![test_column_file()]);
+        if modified_leaf {
+            entry.tracking.status = TrackingStatus::Modified;
+            entry.tracking.modified_snapshot_id = Some(11);
+            entry.tracking.file_sequence_number = Some(3);
+        }
+        let mut leaf = write_leaf(&engine, "metadata/leaf.parquet", &[entry], 8, 100);
+        leaf.tracking.file_sequence_number = Some(5);
+        let checkpoint = write_root(&engine, &[root, leaf]);
+
+        // WHEN: the tree is read through Parquet, including empty and single-row batches.
+        let result = read_tree(&engine, &checkpoint);
+
+        // THEN: the flag gates admission, and data/file sequences survive independently.
+        #[cfg(not(feature = "column-updates-in-dev"))]
+        assert_result_error_with_message(result, "has non-null 'column_files'");
+        #[cfg(feature = "column-updates-in-dev")]
+        {
+            let mut visitor = AddVisitor::default();
+            for batch in result.unwrap() {
+                visitor.visit_rows_of(&ArrowEngineData::new(batch)).unwrap();
+            }
+            let [root, leaf] = visitor.adds.as_slice() else {
+                panic!("expected root and leaf Adds");
+            };
+            assert_eq!(root.default_row_commit_version, Some(9));
+            assert_eq!(root.file_commit_version, Some(4));
+            assert_eq!(leaf.default_row_commit_version, Some(8));
+            assert_eq!(
+                leaf.file_commit_version,
+                Some(if modified_leaf { 3 } else { 5 })
+            );
+            assert_eq!(root.column_files, leaf.column_files);
+            assert_eq!(
+                leaf.column_files.as_ref().unwrap()[0].field_ids,
+                [1, 2147483539]
+            );
+            assert_eq!(leaf.base_row_id, Some(100));
+        }
+    }
+
+    #[rstest]
     #[case::added_modified_snapshot_id(
         TrackingStatus::Added,
         false,
@@ -3056,7 +3411,11 @@ mod tests {
             entry.tracking.modified_snapshot_id = Some(1);
         }
         let result = convert(&[entry]);
-        assert_result_error_with_message(result, &format!("has non-null '{field}'"));
+        if cfg!(feature = "column-updates-in-dev") && set_column_files {
+            assert_eq!(result.unwrap().selection_vector(), &[true]);
+        } else {
+            assert_result_error_with_message(result, &format!("has non-null '{field}'"));
+        }
     }
 
     // The conversion's error cases are covered in `dv_conversion`; this checks one propagates.

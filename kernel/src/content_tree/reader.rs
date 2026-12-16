@@ -1447,6 +1447,8 @@ impl RowVisitor for LeafEntryVisitor {
             }
             let status = TrackingStatus::try_from_repr(getters[2].get(row, TRACKING_STATUS)?)?;
             let sequence_number: Option<i64> = getters[3].get_opt(row, SEQUENCE_NUMBER)?;
+            // Iceberg V4 allows ADDED/MODIFIED to inherit data sequence, but only ADDED may
+            // inherit file sequence: a modification must retain the physical file's version.
             let inherits_sequence = status == TrackingStatus::Added;
             #[cfg(feature = "column-updates-in-dev")]
             let inherits_sequence = inherits_sequence
@@ -1541,6 +1543,8 @@ mod tests {
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use crate::engine::sync::SyncEngine;
     use crate::expressions::{Predicate as Pred, StructData};
+    #[cfg(feature = "column-updates-in-dev")]
+    use crate::log_replay::{FileActionDeduplicator, FileActionKey};
     use crate::scan::state::DvInfo;
     use crate::schema::{StructType, schema_ref};
     use crate::unit_test_utils::adaptive_metadata_fixtures::checkpoint_action_with_root;
@@ -3205,6 +3209,71 @@ mod tests {
             assert_eq!(other.field_ids, [2]);
             assert_eq!(other.location, "s3://bucket/columns/c%20d.parquet");
             assert_eq!(other.file_size_in_bytes, 456);
+
+            // WHEN: imperative replay extracts the mapped Add's logical identity.
+            let mut identity = AmtIdentityVisitor::default();
+            identity.visit_rows_of(batch.as_ref()).unwrap();
+
+            // THEN: the encoded owner location identifies the set in either descriptor order.
+            assert_eq!(identity.keys.len(), 1);
+            assert_eq!(
+                identity.keys[0].column_file_set_id(),
+                Some("columns/a%20b%2520.parquet")
+            );
+        }
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    #[derive(Default)]
+    struct AmtIdentityVisitor {
+        keys: Vec<FileActionKey>,
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    impl RowVisitor for AmtIdentityVisitor {
+        fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+            static COLUMNS: LazyLock<ColumnNamesAndTypes> =
+                LazyLock::new(|| LOG_ADD_SCHEMA.leaves(None));
+            COLUMNS.as_ref()
+        }
+
+        fn visit<'a>(
+            &mut self,
+            row_count: usize,
+            getters: &[&'a dyn GetData<'a>],
+        ) -> KernelResult<()> {
+            let columns = self.selected_column_names_and_types().0;
+            let index = |path: &[&str]| {
+                columns
+                    .iter()
+                    .position(|column| column == &ColumnName::new(path.iter().copied()))
+                    .unwrap()
+            };
+            let path_index = index(&[ADD_NAME, PATH_NAME]);
+            let dv_index = index(&[ADD_NAME, DELETION_VECTOR_NAME, "storageType"]);
+            let column_files_index = index(&[ADD_NAME, "columnFiles"]);
+            let mut seen = HashSet::new();
+            let deduplicator = FileActionDeduplicator::new(
+                &mut seen,
+                false,
+                path_index,
+                index(&[ADD_NAME, SIZE_NAME]),
+                path_index,
+                dv_index,
+                dv_index,
+                None,
+                column_files_index,
+                column_files_index,
+            );
+            for row in 0..row_count {
+                self.keys.push(
+                    deduplicator
+                        .extract_file_action(row, getters, true)?
+                        .unwrap()
+                        .key,
+                );
+            }
+            Ok(())
         }
     }
 
@@ -3392,7 +3461,7 @@ mod tests {
     )]
     #[case::modified_column_files(TrackingStatus::Modified, false, true, true, COLUMN_FILES)]
     #[case::modified_dv_and_column_files(TrackingStatus::Modified, true, true, true, COLUMN_FILES)]
-    fn live_entry_with_modification_errors(
+    fn live_entry_modification_is_gated(
         #[case] status: TrackingStatus,
         #[case] set_deletion_vector: bool,
         #[case] set_column_files: bool,
@@ -3416,6 +3485,40 @@ mod tests {
         } else {
             assert_result_error_with_message(result, &format!("has non-null '{field}'"));
         }
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    #[rstest]
+    #[case::root(false, Some(1), "has non-null 'modified_snapshot_id'")]
+    #[case::leaf(true, Some(1), "has non-null 'modified_snapshot_id'")]
+    #[case::leaf_null_sequence(
+        true,
+        None,
+        "live non-Added leaf entry has a null 'sequence_number'"
+    )]
+    fn empty_column_files_do_not_explain_modification(
+        #[case] leaf: bool,
+        #[case] sequence_number: Option<i64>,
+        #[case] message: &str,
+    ) {
+        // GIVEN: a MODIFIED entry with no DV or actual column updates to explain its modification.
+        let engine = SyncEngine::new();
+        let mut entry = added_data_entry("base.parquet", 10, 5, 0, 1);
+        entry.tracking.status = TrackingStatus::Modified;
+        entry.tracking.modified_snapshot_id = Some(2);
+        entry.tracking.sequence_number = sequence_number;
+        entry.column_files = Some(vec![]);
+
+        // WHEN: the root or leaf converter validates the entry.
+        let result = if leaf {
+            leaf_ctx(&engine, Predicate::FALSE)
+                .convert_leaf_entries_to_add_actions(leaf_batch(&engine, &[entry], 0).as_ref())
+        } else {
+            convert(&[entry])
+        };
+
+        // THEN: an empty list neither recognizes the modification nor permits sequence inheritance.
+        assert_result_error_with_message(result, message);
     }
 
     // The conversion's error cases are covered in `dv_conversion`; this checks one propagates.
@@ -3804,6 +3907,10 @@ mod tests {
 
     #[rstest]
     #[case::sequence(Some(7), None, Some(5), Some(100), SEQUENCE_NUMBER)]
+    #[cfg_attr(
+        feature = "column-updates-in-dev",
+        case::file_sequence(Some(7), Some(5), None, Some(100), FILE_SEQUENCE_NUMBER)
+    )]
     #[case::first_row_id(Some(7), Some(5), Some(5), None, FIRST_ROW_ID)]
     fn leaf_read_context_rejects_null_parent_field(
         #[case] snapshot_id: Option<i64>,

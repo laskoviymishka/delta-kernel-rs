@@ -653,6 +653,83 @@ mod tests {
 
     const TEST_PATH: &str = "data/file.parquet";
 
+    #[cfg(feature = "column-updates-in-dev")]
+    #[rstest]
+    fn dv_update_restoration_preserves_transport_but_strips_written_column_files(
+        #[values(false, true)] data_change: bool,
+    ) -> Result<()> {
+        use crate::arrow::array::{Array, StructArray};
+        use crate::committer::FileSystemCommitter;
+        use crate::engine::sync::SyncEngine;
+        use crate::schema::schema_ref;
+        use crate::transaction::create_table::create_table;
+
+        // GIVEN: cached metadata has nonempty descriptors and a masked row between two files.
+        let engine = SyncEngine::new();
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let transaction = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "value": LONG },
+            "test-engine",
+            data_change,
+        )
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        let rows = ["first.parquet", "masked.parquet", "last.parquet"].map(|path| {
+            serde_json::json!({
+                "path": path, "size": 20, "modificationTime": 0,
+                "fileConstantValues": {"partitionValues": {}},
+                "stats": "{\"numRecords\":10}", "dataChange": true,
+                "newStats": "{\"numRecords\":10,\"tightBounds\":false}",
+                "columnFiles": [{"fieldIds": [1, 2147483539],
+                    "location": "columns.parquet", "fileSizeInBytes": 8}],
+            })
+            .to_string()
+        });
+        let input = engine.json_handler().parse_json(
+            crate::unit_test_utils::string_array_to_engine_data(StringArray::from_iter_values(
+                rows,
+            )),
+            intermediate_dv_schema().clone(),
+        )?;
+
+        // WHEN: the recursively nullable restoration and actual DV-update chain evaluate it.
+        let restored = engine
+            .evaluation_handler()
+            .new_expression_evaluator(
+                nullable_scan_rows_schema().clone(),
+                get_scan_metadata_transform_expr(),
+                nullable_restored_add_schema().clone().into(),
+            )?
+            .evaluate(input.as_ref())?;
+        let restored = ArrowEngineData::try_from_engine_data(restored)?;
+        let add = restored.record_batch().column_by_name("add").unwrap();
+        let add = add.as_any().downcast_ref::<StructArray>().unwrap();
+        let original = crate::engine::arrow_data::extract_record_batch(input.as_ref())?;
+        let restored_files = add.column_by_name("columnFiles").unwrap();
+        let original_files = original.column_by_name("columnFiles").unwrap();
+        let expected_files =
+            crate::arrow::compute::cast(original_files.as_ref(), restored_files.data_type())
+                .map_err(KernelError::from)?;
+        assert_eq!(restored_files, &expected_files);
+        let input = Arc::new(FilteredEngineData::try_new(input, vec![true, false, true])?);
+        let mut output =
+            transaction.generate_adds_for_dv_update(&engine, std::iter::once(input))?;
+        let output = output.next().unwrap()?;
+
+        // THEN: masks and paths survive, while ECU write metadata remains intentionally stripped.
+        assert_eq!(output.selection_vector(), &[true, false, true]);
+        let selected = output.apply_selection_vector()?;
+        let selected = crate::engine::arrow_data::extract_record_batch(selected.as_ref())?;
+        let add = selected.column_by_name("add").unwrap();
+        let add = add.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(add.column_by_name("columnFiles").unwrap().null_count(), 2);
+        let paths = add.column_by_name("path").unwrap();
+        let paths = paths.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(paths.value(0), "first.parquet");
+        assert_eq!(paths.value(1), "last.parquet");
+        Ok(())
+    }
+
     /// Build a single-row scan-metadata-like batch. `path` and `stats` are addressed by name
     /// (matching `DvMatchVisitor::selected_column_names_and_types`), so the surrounding
     /// `extra_columns` and their positions deliberately exercise name-based getter binding.

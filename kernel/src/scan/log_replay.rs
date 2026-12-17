@@ -647,6 +647,8 @@ pub(crate) static SCAN_ROW_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
         nullable CLUSTERING_PROVIDER_NAME: STRING,
         nullable DATA_CHANGE_NAME: BOOLEAN,
     },
+    // TODO(#4490): Keep column-file transport gated until ECU reads are supported.
+    ..(crate::actions::Add::to_schema().fields().filter(|field| field.name() == "columnFiles")),
 };
 
 /// Build the scan-row schema, appending the opt-in typed `stats_parsed` / `partitionValues_parsed`
@@ -780,6 +782,10 @@ fn get_add_transform_expr(
         ])),
     ];
 
+    // TODO(#4490): Preserve raw ownership independently of the scan projection.
+    #[cfg(feature = "column-updates-in-dev")]
+    fields.push(column_expr_ref!("add.columnFiles"));
+
     // Add stats_parsed when needed for data skipping or connector output.
     if let Some(stats_schema) = physical_stats_read_schema {
         let stats_parsed_expr = if has_stats_parsed {
@@ -829,9 +835,9 @@ pub(crate) fn get_scan_metadata_transform_expr() -> ExpressionRef {
                 column_expr_ref!("fileConstantValues.baseRowId"),
                 column_expr_ref!("fileConstantValues.defaultRowCommitVersion"),
                 column_expr_ref!("fileConstantValues.clusteringProvider"),
-                // TODO(#4490): Preserve columnFiles when scan metadata can carry ECU files.
+                // TODO(#4490): Preserve the complete column-file set in cached metadata.
                 #[cfg(feature = "column-updates-in-dev")]
-                Arc::new(null_lit(crate::log_replay::COLUMN_FILES_TYPE.clone())),
+                column_expr_ref!("columnFiles"),
             ]),
         )]))
     });
@@ -946,6 +952,8 @@ impl ScanLogReplayProcessor {
             final_selection,
             row_transform_exprs,
             self.partition_values_source(is_log_batch),
+            #[cfg(feature = "column-updates-in-dev")]
+            &self.state_info,
         )?;
         self.metrics
             .update_peak_hash_set_size(self.seen_file_keys.len());
@@ -1097,6 +1105,53 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "column-updates-in-dev")]
+    #[test]
+    fn column_files_survive_scan_metadata_restoration() -> Result<()> {
+        // GIVEN: raw descriptors include a data column and the identity owner.
+        let engine = SyncEngine::new();
+        let actions =
+            crate::unit_test_utils::column_update_batch(&[("add", Some("cf"))], false, false);
+        let evaluation = engine.evaluation_handler();
+        let scan_rows = evaluation
+            .new_expression_evaluator(
+                COMMIT_READ_SCHEMA.clone(),
+                get_add_transform_expr(None, false, false, false, None, false, None),
+                super::SCAN_ROW_SCHEMA.clone().into(),
+            )?
+            .evaluate(actions.as_ref())?;
+
+        // WHEN: cached scan rows are restored to Add actions without resolving a projection.
+        let restored = evaluation
+            .new_expression_evaluator(
+                super::SCAN_ROW_SCHEMA.clone(),
+                super::get_scan_metadata_transform_expr(),
+                crate::scan::restored_add_schema().clone().into(),
+            )?
+            .evaluate(scan_rows.as_ref())?;
+
+        // THEN: the full descriptor array survives, not just the projected fields.
+        let original = crate::engine::arrow_data::extract_record_batch(actions.as_ref())?;
+        let restored = crate::engine::arrow_data::extract_record_batch(restored.as_ref())?;
+        let original_add = original
+            .column_by_name("add")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<crate::arrow::array::StructArray>()
+            .unwrap();
+        let restored_add = restored
+            .column_by_name("add")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<crate::arrow::array::StructArray>()
+            .unwrap();
+        assert_eq!(
+            original_add.column_by_name("columnFiles"),
+            restored_add.column_by_name("columnFiles"),
+        );
+        Ok(())
+    }
+
     #[test]
     fn test_scan_action_iter_with_remove() {
         run_with_validate_callback(
@@ -1196,6 +1251,18 @@ mod tests {
     }
 
     #[cfg(feature = "column-updates-in-dev")]
+    fn column_file_identity_state() -> Result<StateInfo> {
+        let mut state = get_simple_state_info(schema_ref! { nullable "value": LONG }, vec![])?;
+        state.table_schema = schema_ref! {
+            (crate::schema::StructField::nullable("value", DataType::LONG).with_metadata([
+                (crate::schema::ColumnMetadataKey::ColumnMappingId.as_ref(),
+                    crate::schema::MetadataValue::Number(7)),
+            ])),
+        };
+        Ok(state)
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
     #[rstest]
     fn column_file_identity_cancels_replaced_scan_add(
         #[values(false, true)] checkpoint: bool,
@@ -1209,7 +1276,7 @@ mod tests {
         }
         let original = [("add", Some("cf1"))];
         let engine = SyncEngine::new();
-        let state = get_simple_state_info(schema_ref! { nullable "value": LONG }, vec![])?;
+        let state = column_file_identity_state()?;
         let mut processor = ScanLogReplayProcessor::new(
             &engine,
             Arc::new(state),
@@ -1250,7 +1317,7 @@ mod tests {
     ) -> Result<()> {
         // GIVEN: a base removal and ECU add share a path and unchanged DV.
         let engine = SyncEngine::new();
-        let state = get_simple_state_info(schema_ref! { nullable "value": LONG }, vec![])?;
+        let state = column_file_identity_state()?;
         let mut processor = ScanLogReplayProcessor::new(
             &engine,
             Arc::new(state),
@@ -1411,6 +1478,8 @@ mod tests {
         let batch = vec![add_batch_simple(COMMIT_READ_SCHEMA.clone())];
         let logical_schema = schema_ref! {};
         let state_info = Arc::new(StateInfo {
+            #[cfg(feature = "column-updates-in-dev")]
+            table_schema: logical_schema.clone(),
             logical_schema: logical_schema.clone(),
             physical_schema: logical_schema.clone(),
             physical_predicate: PhysicalPredicate::None,

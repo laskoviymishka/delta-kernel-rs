@@ -124,6 +124,10 @@ pub fn transform_to_logical(
 /// A `ScanFile` represents information about one file that needs to be scanned to read a table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScanFile {
+    /// Column files supplying fields of this scan. Stitch by position before applying the DV.
+    // TODO(#4490): Stabilize the engine-facing plan before enabling ECU scans.
+    #[cfg(feature = "column-updates-in-dev")]
+    pub column_files: Vec<super::ScanColumnFile>,
     /// Path to the file
     pub path: String,
     /// Size of the file
@@ -139,6 +143,8 @@ pub struct ScanFile {
     pub transform: Option<ExpressionRef>,
     /// a `HashMap<String, String>` which map partition names to the value they have in this file
     pub partition_values: HashMap<String, String>,
+    #[cfg(feature = "column-updates-in-dev")]
+    pub(crate) base_read_schema: SchemaRef,
 }
 
 pub type ScanCallback<T> = fn(context: &mut T, scan_file: ScanFile);
@@ -172,6 +178,8 @@ impl ScanMetadata {
         let mut visitor = ScanFileVisitor {
             callback,
             transforms: &self.scan_file_transforms,
+            #[cfg(feature = "column-updates-in-dev")]
+            column_file_plans: &self.column_file_plans,
             context,
         };
         visitor.visit_rows_of(&self.scan_files)?;
@@ -180,6 +188,8 @@ impl ScanMetadata {
 }
 // add some visitor magic for engines
 struct ScanFileVisitor<'a, T> {
+    #[cfg(feature = "column-updates-in-dev")]
+    column_file_plans: &'a [Option<super::column_files::ColumnFileReadPlan>],
     callback: ScanCallback<T>,
     transforms: &'a [Option<ExpressionRef>],
     context: T,
@@ -196,7 +206,7 @@ impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
         rows: RowIndexIterator<'_>,
     ) -> KernelResult<()> {
         require!(
-            getters.len() == 15,
+            getters.len() == self.selected_column_names_and_types().0.len(),
             KernelError::InternalError(format!(
                 "Wrong number of ScanFileVisitor getters: {}",
                 getters.len()
@@ -224,7 +234,17 @@ impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
                 let dv_info = DvInfo { deletion_vector };
                 let partition_values =
                     getters[9].get(row_index, "scanFile.fileConstantValues.partitionValues")?;
+                #[cfg(feature = "column-updates-in-dev")]
+                let plan = self
+                    .column_file_plans
+                    .get(row_index)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| KernelError::internal_error("missing column-file read plan"))?;
                 let scan_file = ScanFile {
+                    #[cfg(feature = "column-updates-in-dev")]
+                    column_files: plan.column_files.clone(),
+                    #[cfg(feature = "column-updates-in-dev")]
+                    base_read_schema: plan.base_read_schema.clone(),
                     path,
                     size,
                     modification_time,

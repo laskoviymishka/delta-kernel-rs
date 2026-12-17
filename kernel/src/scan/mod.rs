@@ -93,6 +93,11 @@ use crate::{
 };
 
 pub(crate) mod data_skipping;
+// TODO(#4490): Stabilize the per-file ECU plan with column-update read support.
+#[cfg(feature = "column-updates-in-dev")]
+mod column_files;
+#[cfg(feature = "column-updates-in-dev")]
+pub use column_files::ScanColumnFile;
 pub(crate) mod field_classifiers;
 pub mod log_replay;
 pub(crate) mod metrics;
@@ -1022,6 +1027,8 @@ pub struct ScanMetadata {
     /// Set by log replay from the evaluator that produced `scan_files`. See
     /// [`Self::partition_values_source`].
     partition_values_source: Option<ParsedColumnSource>,
+    #[cfg(feature = "column-updates-in-dev")]
+    column_file_plans: Vec<Option<column_files::ColumnFileReadPlan>>,
 }
 
 impl ScanMetadata {
@@ -1053,9 +1060,15 @@ impl ScanMetadata {
         selection_vector: Vec<bool>,
         scan_file_transforms: Vec<Option<ExpressionRef>>,
         partition_values_source: Option<ParsedColumnSource>,
-    ) -> KernelResult<Self> {
+        #[cfg(feature = "column-updates-in-dev")] state_info: &StateInfo,
+    ) -> Result<Self> {
+        let scan_files = FilteredEngineData::try_new(data, selection_vector)?;
+        #[cfg(feature = "column-updates-in-dev")]
+        let column_file_plans = column_files::resolve_column_file_plans(&scan_files, state_info)?;
         Ok(Self {
-            scan_files: FilteredEngineData::try_new(data, selection_vector)?,
+            scan_files,
+            #[cfg(feature = "column-updates-in-dev")]
+            column_file_plans,
             scan_file_transforms,
             partition_values_source,
         })
@@ -1894,8 +1907,12 @@ impl Scan {
 ///      clusteringProvider: string,
 ///      dataChange: boolean,
 ///    }
+///    columnFiles: array<struct<fieldIds: array<int>, location: string, fileSizeInBytes: long>>,
 /// }
 /// ```
+///
+/// `columnFiles` is present only with the `column-updates-in-dev` feature. It retains all raw
+/// descriptors, including those not needed by this scan's projection.
 ///
 /// `fileConstantValues.dataChange` is the `dataChange` stored on the add action that the row was
 /// replayed from. Checkpoint writers may rewrite that value, so it is not a stable per-file

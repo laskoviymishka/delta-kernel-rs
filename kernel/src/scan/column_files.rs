@@ -1,6 +1,6 @@
 //! Per-file ECU read plans. TODO(#4490): Stabilize after column-update reads are supported.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use super::state_info::StateInfo;
@@ -57,7 +57,11 @@ pub(super) struct ColumnFileReadPlan {
 }
 
 impl ColumnFileReadPlan {
-    pub(super) fn try_new(files: Vec<ColumnFileDescriptor>, state: &StateInfo) -> Result<Self> {
+    fn try_new(
+        files: Vec<ColumnFileDescriptor>,
+        state: &StateInfo,
+        physical_field_ids: &HashMap<&str, i64>,
+    ) -> Result<Self> {
         if files.is_empty() {
             return Ok(Self {
                 column_files: Vec::new(),
@@ -65,52 +69,37 @@ impl ColumnFileReadPlan {
             });
         }
         ColumnFileDescriptor::validate_all(&files, &state.table_schema)?;
-        let row_commit_version_name = state
-            .transform_spec
+        let owners: HashMap<_, _> = files
             .iter()
-            .flat_map(|spec| spec.iter())
-            .find_map(|spec| {
-                if let FieldTransformSpec::GenerateRowCommitVersion { field_name } = spec {
-                    Some(field_name)
-                } else {
-                    None
-                }
-            });
+            .enumerate()
+            .flat_map(|(index, file)| {
+                file.field_ids
+                    .iter()
+                    .map(move |&field_id| (i64::from(field_id), index))
+            })
+            .collect();
+        let mut file_fields = vec![Vec::new(); files.len()];
         let mut covered = HashSet::new();
-        let mut column_files = Vec::new();
-        for descriptor in files {
-            let mut fields = Vec::new();
-            for field in state.physical_schema.fields() {
-                let field_id = if row_commit_version_name == Some(field.name()) {
-                    Some(i64::from(ROW_COMMIT_VERSION_FIELD_ID))
-                } else {
-                    state
-                        .table_schema
-                        .fields()
-                        .find(|logical| {
-                            logical.physical_name(state.column_mapping_mode) == field.name()
-                        })
-                        .and_then(|logical| logical.column_mapping_id())
-                };
-                if !field_id.is_some_and(|id| {
-                    descriptor
-                        .field_ids
-                        .iter()
-                        .any(|&owned| i64::from(owned) == id)
-                }) {
-                    continue;
-                }
-                covered.insert(field.name().clone());
-                let mut field = field.clone();
-                field.nullable = true;
-                if row_commit_version_name == Some(field.name()) {
-                    field.metadata.insert(
-                        ColumnMetadataKey::ParquetFieldId.as_ref().into(),
-                        MetadataValue::Number(i64::from(ROW_COMMIT_VERSION_FIELD_ID)),
-                    );
-                }
-                fields.push(field);
+        for field in state.physical_schema.fields() {
+            let Some(field_id) = physical_field_ids.get(field.name().as_str()) else {
+                continue;
+            };
+            let Some(&owner) = owners.get(field_id) else {
+                continue;
+            };
+            covered.insert(field.name().clone());
+            let mut field = field.clone();
+            field.nullable = true;
+            if *field_id == i64::from(ROW_COMMIT_VERSION_FIELD_ID) {
+                field.metadata.insert(
+                    ColumnMetadataKey::ParquetFieldId.as_ref().into(),
+                    MetadataValue::Number(*field_id),
+                );
             }
+            file_fields[owner].push(field);
+        }
+        let mut column_files = Vec::new();
+        for (descriptor, fields) in files.into_iter().zip(file_fields) {
             if !fields.is_empty() {
                 column_files.push(ScanColumnFile {
                     descriptor,
@@ -141,15 +130,34 @@ pub(super) fn resolve_column_file_plans(
         files: vec![None; scan_files.data().len()],
     };
     visitor.visit_rows_of(scan_files)?;
+    let physical_field_ids = physical_field_ids(state);
     visitor
         .files
         .into_iter()
         .map(|files| {
             files
-                .map(|files| ColumnFileReadPlan::try_new(files, state))
+                .map(|files| ColumnFileReadPlan::try_new(files, state, &physical_field_ids))
                 .transpose()
         })
         .collect()
+}
+
+fn physical_field_ids(state: &StateInfo) -> HashMap<&str, i64> {
+    let mut field_ids: HashMap<_, _> = state
+        .table_schema
+        .fields()
+        .filter_map(|field| {
+            field
+                .column_mapping_id()
+                .map(|field_id| (field.physical_name(state.column_mapping_mode), field_id))
+        })
+        .collect();
+    for spec in state.transform_spec.iter().flat_map(|spec| spec.iter()) {
+        if let FieldTransformSpec::GenerateRowCommitVersion { field_name } = spec {
+            field_ids.insert(field_name.as_str(), i64::from(ROW_COMMIT_VERSION_FIELD_ID));
+        }
+    }
+    field_ids
 }
 
 struct ColumnFilesVisitor {
@@ -284,7 +292,8 @@ mod tests {
         let state = state(ColumnMappingMode::Name, &["beta"], false);
 
         // WHEN: ownership is resolved against the complete table schema.
-        let result = ColumnFileReadPlan::try_new(descriptors(ids), &state);
+        let result =
+            ColumnFileReadPlan::try_new(descriptors(ids), &state, &physical_field_ids(&state));
 
         // THEN: projection pruning cannot hide an invalid descriptor.
         crate::unit_test_utils::assert_result_error_with_message(result, message);
@@ -435,7 +444,7 @@ mod tests {
         }
 
         // WHEN: the scan computes one read plan for this base file.
-        let plan = ColumnFileReadPlan::try_new(files.clone(), &state)?;
+        let plan = ColumnFileReadPlan::try_new(files.clone(), &state, &physical_field_ids(&state))?;
 
         // THEN: ownership follows IDs, unused files disappear, and covered fields leave the base.
         let actual: BTreeMap<_, _> = plan

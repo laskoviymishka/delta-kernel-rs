@@ -977,6 +977,38 @@ pub struct ParquetFooter {
 /// Connectors can leverage this trait to provide their own custom
 /// implementation of Parquet data file functionalities to Delta Kernel.
 pub trait ParquetHandler: AsAny {
+    /// Reads a base file and its column files, stitched by base-file row position.
+    ///
+    /// Each column file is paired with its projected physical schema; these schemas and
+    /// `base_schema` must assign each field in `physical_schema` to exactly one input. The
+    /// returned batches contain those fields in `physical_schema` order, with column-file
+    /// fields nullable. Batch boundaries may differ between inputs, but row counts must agree.
+    /// Predicates and deletion vectors must not remove rows from any input before stitching.
+    /// Apply deletion vectors to the returned rows using base-file positions.
+    ///
+    /// File locations must already be resolved. Generate virtual metadata columns only from
+    /// the base file. Implementations without column-file support return an unsupported error.
+    /// Cancellation follows the [engine operation contract](crate::cancellation).
+    #[cfg(feature = "column-updates-in-dev")]
+    // TODO(#4490): Stabilize the column-file read interface.
+    fn read_parquet_file_with_column_files(
+        &self,
+        file: &FileMeta,
+        base_schema: SchemaRef,
+        column_files: &[(FileMeta, SchemaRef)],
+        physical_schema: SchemaRef,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> Result<FileDataReadResultIterator> {
+        let _ = (
+            file,
+            base_schema,
+            column_files,
+            physical_schema,
+            cancellation_token,
+        );
+        Err(KernelError::unsupported("ParquetHandler does not support column-file reads").into())
+    }
+
     /// Read and parse the Parquet file at given locations and return the data as EngineData with
     /// the columns requested by physical schema. The ParquetHandler _must_ return exactly the
     /// columns specified in `physical_schema`, and they _must_ be in schema order.

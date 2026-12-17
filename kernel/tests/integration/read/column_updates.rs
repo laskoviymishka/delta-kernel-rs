@@ -24,10 +24,15 @@ const DELETED: [usize; 6] = [3, 4, 7, 11, 18, 29];
 const ROW_COMMIT_VERSION_FIELD_ID: i32 = 2147483539;
 
 struct ColumnUpdateFixture {
-    engine: Arc<dyn Engine>,
+    source: TableSource,
     store: Arc<InMemory>,
-    root: Url,
     schema: SchemaRef,
+    small_row_groups: bool,
+}
+
+struct TableSource {
+    engine: Arc<dyn Engine>,
+    root: Url,
 }
 
 impl ColumnUpdateFixture {
@@ -47,31 +52,54 @@ impl ColumnUpdateFixture {
             .unwrap(),
         );
         Self {
-            engine,
+            source: TableSource {
+                engine,
+                root: Url::parse("memory:///table%20root/").unwrap(),
+            },
             store,
-            root: Url::parse("memory:///table%20root/").unwrap(),
             schema,
+            small_row_groups: false,
         }
     }
 
-    fn write(&self, name: &str, fields: Vec<StructField>, columns: Vec<ArrayRef>) -> Value {
+    async fn write(&self, name: &str, fields: Vec<StructField>, columns: Vec<ArrayRef>) -> Value {
         let schema = StructType::try_new(fields).unwrap();
         let arrow_schema: ArrowSchema = (&schema).try_into_arrow().unwrap();
         let batch = RecordBatch::try_new(Arc::new(arrow_schema), columns).unwrap();
-        let size = self
-            .engine
-            .parquet_handler()
-            .write_parquet_file(
-                self.root.join(name).unwrap(),
-                Box::new(std::iter::once(Ok(
-                    Box::new(ArrowEngineData::new(batch)) as Box<dyn EngineData>
-                ))),
-            )
-            .unwrap();
+        let location = self.source.root.join(name).unwrap();
+        let size = if self.small_row_groups && name == "wide.parquet" {
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(3))
+                .build();
+            let bytes = record_batch_to_bytes_with_props(&batch, properties);
+            let size = bytes.len() as u64;
+            self.store
+                .put(&Path::from_url_path(location.path()).unwrap(), bytes.into())
+                .await
+                .unwrap();
+            size
+        } else {
+            self.source
+                .engine
+                .parquet_handler()
+                .write_parquet_file(
+                    location,
+                    Box::new(std::iter::once(Ok(
+                        Box::new(ArrowEngineData::new(batch)) as Box<dyn EngineData>
+                    ))),
+                )
+                .unwrap()
+        };
         json!({"location": name, "fileSizeInBytes": size})
     }
 
-    fn data(&self, name: &str, offset: i64, include_right: bool, version: bool) -> Value {
+    async fn data(
+        &self,
+        name: &str,
+        offset: i64,
+        include_right: bool,
+        version: Option<i64>,
+    ) -> Value {
         let physical = self.schema.make_physical(ColumnMappingMode::Id).unwrap();
         let mut fields = vec![physical.field("physical_left").unwrap().clone()];
         let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from_iter_values(
@@ -102,7 +130,7 @@ impl ColumnUpdateFixture {
             )));
             fields.push(right);
         }
-        if version {
+        if let Some(version) = version {
             fields.push(
                 StructField::nullable("renamed_version", DataType::LONG).with_metadata([(
                     ColumnMetadataKey::ParquetFieldId.as_ref(),
@@ -110,15 +138,15 @@ impl ColumnUpdateFixture {
                 )]),
             );
             columns.push(Arc::new(Int64Array::from_iter(
-                (0..ROWS).map(|row| (row % 2 == 1).then_some(0)),
+                (0..ROWS).map(|row| (row % 2 == 1).then_some(version)),
             )));
         }
-        self.write(name, fields, columns)
+        self.write(name, fields, columns).await
     }
 
     async fn commit(&self, version: u64, actions: Vec<Value>) {
         add_commit(
-            self.root.as_str(),
+            self.source.root.as_str(),
             self.store.as_ref(),
             version,
             actions
@@ -132,7 +160,7 @@ impl ColumnUpdateFixture {
     }
 
     async fn history(&self, narrowed: bool, missing_version: bool, dv: bool) -> u64 {
-        let base = self.data("base%20file.parquet", 0, true, false);
+        let base = self.data("base%20file.parquet", 0, true, None).await;
         let add = json!({"path": base["location"], "size": base["fileSizeInBytes"],
             "modificationTime": 100, "partitionValues": {}, "dataChange": true,
             "baseRowId": 100, "defaultRowCommitVersion": 0,
@@ -156,8 +184,15 @@ impl ColumnUpdateFixture {
             ],
         )
         .await;
-        let mut wide = self.data("wide.parquet", 100, narrowed, !missing_version);
-        wide["location"] = json!(self.root.join("wide.parquet").unwrap().as_str());
+        let mut wide = self
+            .data(
+                "wide.parquet",
+                100,
+                narrowed,
+                (!missing_version).then_some(0),
+            )
+            .await;
+        wide["location"] = json!(self.source.root.join("wide.parquet").unwrap().as_str());
         wide["fieldIds"] = if narrowed {
             json!([1, 2, ROW_COMMIT_VERSION_FIELD_ID])
         } else {
@@ -182,7 +217,14 @@ impl ColumnUpdateFixture {
         if !narrowed {
             return 1;
         }
-        let mut narrow = self.data("narrow%20file.parquet", 200, false, !missing_version);
+        let mut narrow = self
+            .data(
+                "narrow%20file.parquet",
+                200,
+                false,
+                (!missing_version).then_some(1),
+            )
+            .await;
         narrow["fieldIds"] = json!([1, ROW_COMMIT_VERSION_FIELD_ID]);
         let mut final_add = updated.clone();
         final_add["columnFiles"][0]["fieldIds"] = json!([2]);
@@ -202,14 +244,31 @@ impl ColumnUpdateFixture {
     }
 
     fn scan(&self, version: u64, tracking: bool, projection: Option<&str>) -> Scan {
+        let predicate = (projection != Some("right")).then(|| {
+            let threshold = if version == 0 { -1i64 } else { 50i64 };
+            Arc::new(Pred::gt(col!("left"), lit(threshold)))
+        });
+        self.source.scan(version, tracking, projection, predicate)
+    }
+}
+
+impl TableSource {
+    fn scan(
+        &self,
+        version: u64,
+        tracking: bool,
+        projection: Option<&str>,
+        predicate: Option<PredicateRef>,
+    ) -> Scan {
         let snapshot = Snapshot::builder_for(self.root.clone())
             .at_version(version)
             .build(self.engine.as_ref())
             .unwrap();
+        let table_schema = snapshot.schema();
         let mut schema = if let Some(name) = projection {
-            StructType::try_new([self.schema.field(name).unwrap().clone()]).unwrap()
+            StructType::try_new([table_schema.field(name).unwrap().clone()]).unwrap()
         } else {
-            self.schema.as_ref().clone()
+            table_schema.as_ref().clone()
         };
         if tracking {
             schema = schema
@@ -219,13 +278,15 @@ impl ColumnUpdateFixture {
                 .unwrap();
         }
         let builder = snapshot.scan_builder().with_schema(Arc::new(schema));
-        let builder = if projection == Some("right") {
-            builder
+        if let Some(predicate) = predicate {
+            builder.with_predicate(predicate).build().unwrap()
         } else {
-            let threshold = if version == 0 { -1i64 } else { 50i64 };
-            builder.with_predicate(Arc::new(Pred::gt(col!("left"), lit(threshold))))
-        };
-        builder.build().unwrap()
+            builder.build().unwrap()
+        }
+    }
+
+    fn assert_rows(&self, scan: &Scan, expected: Vec<Vec<String>>) {
+        assert_eq!(scan_rows(scan, self.engine.clone()), expected);
     }
 }
 
@@ -268,14 +329,45 @@ async fn column_update_scan_values_dv_tracking_and_time_travel(
     #[values(false, true)] dv: bool,
     #[values(false, true)] tracking: bool,
     #[values(2, 7)] batch_size: usize,
+    #[values(false, true)] small_row_groups: bool,
 ) {
     // GIVEN: real Parquet inputs and log history, not DBR golden output.
-    let fixture = ColumnUpdateFixture::new(batch_size).await;
+    let mut fixture = ColumnUpdateFixture::new(batch_size).await;
+    fixture.small_row_groups = small_row_groups;
     let latest = fixture.history(narrowed, missing_version, dv).await;
+    if small_row_groups {
+        let physical = fixture.schema.make_physical(ColumnMappingMode::Id).unwrap();
+        let schema = Arc::new(
+            StructType::try_new([physical.field("physical_left").unwrap().clone()]).unwrap(),
+        );
+        let mut boundaries = Vec::new();
+        for name in ["base%20file.parquet", "wide.parquet"] {
+            let location = fixture.source.root.join(name).unwrap();
+            let metadata = fixture
+                .store
+                .head(&Path::from_url_path(location.path()).unwrap())
+                .await
+                .unwrap();
+            let batches: Vec<_> = fixture
+                .source
+                .engine
+                .parquet_handler()
+                .read_parquet_files(
+                    &[FileMeta::new(location, 0, metadata.size)],
+                    schema.clone(),
+                    None,
+                )
+                .unwrap()
+                .map(|batch| batch.unwrap().len())
+                .collect();
+            assert_eq!(batches.iter().sum::<usize>(), ROWS);
+            boundaries.push(batches);
+        }
+        assert_ne!(boundaries[0], boundaries[1]);
+    }
     for version in 0..=latest {
         let scan = fixture.scan(version, tracking, None);
         // WHEN: the actual metered default engine executes the synthetic fixture scan.
-        let actual = scan_rows(&scan, fixture.engine.clone());
         // THEN: DV positions and row identities use the base, while values use their owners.
         let expected: Vec<_> = (0..ROWS)
             .filter(|row| !(dv && version > 0 && DELETED.contains(row)))
@@ -284,8 +376,8 @@ async fn column_update_scan_values_dv_tracking_and_time_travel(
                 let right = row as i64 + if narrowed && version > 0 { 100 } else { 0 };
                 let mut values = vec![left.to_string(), format!("{{items: [{right}, ]}}")];
                 if tracking {
-                    values.push(if version == 0 || (!missing_version && row % 2 == 1) {
-                        "0".into()
+                    values.push(if version > 0 && !missing_version && row % 2 == 1 {
+                        (version - 1).to_string()
                     } else {
                         version.to_string()
                     });
@@ -294,7 +386,7 @@ async fn column_update_scan_values_dv_tracking_and_time_travel(
                 values
             })
             .collect();
-        assert_eq!(actual, expected, "snapshot version {version}");
+        fixture.source.assert_rows(&scan, expected);
     }
 }
 
@@ -306,14 +398,14 @@ async fn column_update_scan_empty_base_projection_and_unsupported_handler() {
     let scan = fixture.scan(1, false, Some("left"));
     // WHEN: all requested data comes from the update file.
     let rows: usize = scan
-        .execute(fixture.engine.clone())
+        .execute(fixture.source.engine.clone())
         .unwrap()
         .map(|batch| batch.unwrap().len())
         .sum();
     // THEN: zero-column base batches still contribute row counts and no predicates are pushed.
     assert_eq!(rows, ROWS);
     let unsupported = Arc::new(
-        DelegatingEngine::new(fixture.engine.clone())
+        DelegatingEngine::new(fixture.source.engine.clone())
             .with_parquet_handler(SyncEngine::new().parquet_handler()),
     );
     let errors = scan.execute(unsupported).unwrap().collect::<Vec<_>>();
@@ -335,12 +427,14 @@ async fn column_update_scan_uncovered_projection_uses_base_reader() {
     let scan = fixture.scan(1, false, Some("right"));
     fixture
         .store
-        .delete(&Path::from_url_path(fixture.root.join("wide.parquet").unwrap().path()).unwrap())
+        .delete(
+            &Path::from_url_path(fixture.source.root.join("wide.parquet").unwrap().path()).unwrap(),
+        )
         .await
         .unwrap();
     // WHEN: the projection-pruned plan executes with its unneeded update file absent.
     let rows: usize = scan
-        .execute(fixture.engine.clone())
+        .execute(fixture.source.engine.clone())
         .unwrap()
         .map(|batch| batch.unwrap().len())
         .sum();
@@ -356,14 +450,15 @@ async fn column_update_scan_plan_handler_uses_real_fallback() {
     fixture.history(true, false, true).await;
     let handler = delta_kernel::engine::plans::parquet::PlanBasedParquetHandler::new(
         Arc::new(delta_kernel::engine::sync::plan::SyncPlanExecutor::default()),
-        Some(fixture.engine.parquet_handler()),
+        Some(fixture.source.engine.parquet_handler()),
     );
     let engine = Arc::new(
-        DelegatingEngine::new(fixture.engine.clone()).with_parquet_handler(Arc::new(handler)),
+        DelegatingEngine::new(fixture.source.engine.clone())
+            .with_parquet_handler(Arc::new(handler)),
     );
     let scan = fixture.scan(2, true, None);
     // WHEN: the same scan is executed with and without the plan-based adapter.
-    let expected = scan_rows(&scan, fixture.engine.clone());
+    let expected = scan_rows(&scan, fixture.source.engine.clone());
     let actual = scan_rows(&scan, engine);
     // THEN: the fallback preserves stitched values, DV positions, and row metadata.
     assert_eq!(actual, expected);
@@ -386,8 +481,8 @@ async fn column_update_scan_advertised_feature_stays_rejected() {
         )
         .await;
     // WHEN: normal admission is used rather than the fixture-only protocol omission.
-    let result = Snapshot::builder_for(fixture.root.clone())
-        .build(fixture.engine.as_ref())
+    let result = Snapshot::builder_for(fixture.source.root.clone())
+        .build(fixture.source.engine.as_ref())
         .and_then(|snapshot| snapshot.scan_builder().build());
     // THEN: PR6b does not enable production ECU scans.
     assert!(
@@ -407,15 +502,15 @@ async fn column_update_scan_wrappers_preserve_counts_and_cancellation(
     // GIVEN: a real stitched scan through counting and token-recording decorators.
     let fixture = ColumnUpdateFixture::new(7).await;
     fixture.history(true, false, false).await;
-    let counted = Arc::new(CountingEngine::new(fixture.engine.clone()));
+    let counted = Arc::new(CountingEngine::new(fixture.source.engine.clone()));
     let (engine, captured) = token_capturing_engine(counted.clone());
     let token: CancellationTokenRef = Arc::new(if cancelled {
         TestCancellationToken::cancelled()
     } else {
         TestCancellationToken::default()
     });
-    let snapshot = Snapshot::builder_for(fixture.root.clone())
-        .build(fixture.engine.as_ref())
+    let snapshot = Snapshot::builder_for(fixture.source.root.clone())
+        .build(fixture.source.engine.as_ref())
         .unwrap();
     let scan = snapshot
         .scan_builder()

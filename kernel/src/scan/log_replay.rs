@@ -647,6 +647,8 @@ pub(crate) static SCAN_ROW_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
         nullable CLUSTERING_PROVIDER_NAME: STRING,
         nullable DATA_CHANGE_NAME: BOOLEAN,
     },
+    // TODO(#4490): Keep column-file transport gated until ECU reads are supported.
+    ..(crate::actions::Add::to_schema().fields().filter(|field| field.name() == "columnFiles")),
 };
 
 /// Build the scan-row schema, appending the opt-in typed `stats_parsed` / `partitionValues_parsed`
@@ -780,6 +782,10 @@ fn get_add_transform_expr(
         ])),
     ];
 
+    // TODO(#4490): Preserve raw ownership independently of the scan projection.
+    #[cfg(feature = "column-updates-in-dev")]
+    fields.push(column_expr_ref!("add.columnFiles"));
+
     // Add stats_parsed when needed for data skipping or connector output.
     if let Some(stats_schema) = physical_stats_read_schema {
         let stats_parsed_expr = if has_stats_parsed {
@@ -829,9 +835,9 @@ pub(crate) fn get_scan_metadata_transform_expr() -> ExpressionRef {
                 column_expr_ref!("fileConstantValues.baseRowId"),
                 column_expr_ref!("fileConstantValues.defaultRowCommitVersion"),
                 column_expr_ref!("fileConstantValues.clusteringProvider"),
-                // TODO(#4490): Preserve columnFiles when scan metadata can carry ECU files.
+                // TODO(#4490): Preserve the complete column-file set in cached metadata.
                 #[cfg(feature = "column-updates-in-dev")]
-                Arc::new(null_lit(crate::log_replay::COLUMN_FILES_TYPE.clone())),
+                column_expr_ref!("columnFiles"),
             ]),
         )]))
     });
@@ -1095,6 +1101,53 @@ mod tests {
             (),
             validate_simple,
         );
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    #[test]
+    fn column_files_survive_scan_metadata_restoration() -> Result<()> {
+        // GIVEN: raw descriptors include a data column and the identity owner.
+        let engine = SyncEngine::new();
+        let actions =
+            crate::unit_test_utils::column_update_batch(&[("add", Some("cf"))], false, false);
+        let evaluation = engine.evaluation_handler();
+        let scan_rows = evaluation
+            .new_expression_evaluator(
+                COMMIT_READ_SCHEMA.clone(),
+                get_add_transform_expr(None, false, false, false, None, false, None),
+                super::SCAN_ROW_SCHEMA.clone().into(),
+            )?
+            .evaluate(actions.as_ref())?;
+
+        // WHEN: cached scan rows are restored to Add actions without resolving a projection.
+        let restored = evaluation
+            .new_expression_evaluator(
+                super::SCAN_ROW_SCHEMA.clone(),
+                super::get_scan_metadata_transform_expr(),
+                crate::scan::restored_add_schema().clone().into(),
+            )?
+            .evaluate(scan_rows.as_ref())?;
+
+        // THEN: the full descriptor array survives, not just the projected fields.
+        let original = crate::engine::arrow_data::extract_record_batch(actions.as_ref())?;
+        let restored = crate::engine::arrow_data::extract_record_batch(restored.as_ref())?;
+        let original_add = original
+            .column_by_name("add")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<crate::arrow::array::StructArray>()
+            .unwrap();
+        let restored_add = restored
+            .column_by_name("add")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<crate::arrow::array::StructArray>()
+            .unwrap();
+        assert_eq!(
+            original_add.column_by_name("columnFiles"),
+            restored_add.column_by_name("columnFiles"),
+        );
+        Ok(())
     }
 
     #[test]

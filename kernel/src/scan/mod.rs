@@ -1894,8 +1894,12 @@ impl Scan {
 ///      clusteringProvider: string,
 ///      dataChange: boolean,
 ///    }
+///    columnFiles: array<struct<fieldIds: array<int>, location: string, fileSizeInBytes: long>>,
 /// }
 /// ```
+///
+/// `columnFiles` is present only with the `column-updates-in-dev` feature. It retains all raw
+/// descriptors, including those not needed by this scan's projection.
 ///
 /// `fileConstantValues.dataChange` is the `dataChange` stored on the add action that the row was
 /// replayed from. Checkpoint writers may rewrite that value, so it is not a stable per-file

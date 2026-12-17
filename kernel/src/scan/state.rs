@@ -196,7 +196,7 @@ impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
         rows: RowIndexIterator<'_>,
     ) -> KernelResult<()> {
         require!(
-            getters.len() == 15,
+            getters.len() == self.selected_column_names_and_types().0.len(),
             KernelError::InternalError(format!(
                 "Wrong number of ScanFileVisitor getters: {}",
                 getters.len()

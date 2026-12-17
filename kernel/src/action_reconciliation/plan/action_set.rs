@@ -2,8 +2,6 @@
 
 #![allow(dead_code)]
 
-use std::sync::LazyLock;
-
 use crate::KernelResult;
 use crate::actions::{
     ADD_NAME, DOMAIN_METADATA_NAME, METADATA_NAME, PROTOCOL_NAME, Protocol, REMOVE_NAME,
@@ -12,6 +10,8 @@ use crate::actions::{
 use crate::expressions::{
     ColumnName, Expression as Expr, Predicate, col, column_name, joined_column_expr,
 };
+#[cfg(feature = "column-updates-in-dev")]
+use crate::expressions::{UnaryExpressionOp, null_lit};
 use crate::schema::{DataType, SchemaRef, StructField, StructType, schema};
 
 /// Name of the column used to identify actions during log replay.
@@ -144,23 +144,20 @@ impl ActionSet {
         source: ActionSource,
         _protocol: &Protocol,
     ) -> KernelResult<(StructField, Expr)> {
+        #[cfg(not(feature = "column-updates-in-dev"))]
+        let column_updates = false;
+        // TODO(#4490): Use named column update table features.
         #[cfg(feature = "column-updates-in-dev")]
-        if self.live_adds
+        let column_updates = self.live_adds
             && ["columnUpdates-preview", "columnUpdates"]
                 .into_iter()
-                .any(|name| _protocol.has_table_feature(&name.to_string().into()))
-        {
-            // TODO(#4490): Extract the owning column file location in the portable key expression.
-            return Err(crate::KernelError::unsupported(
-                "Declarative file action replay does not support columnFiles",
-            ));
-        }
+                .any(|name| _protocol.has_table_feature(&name.to_string().into()));
         let actions = self;
         let mut lanes = vec![];
         if actions.live_adds {
             lanes.push((
-                FILE_ACTION_KEY_FIELD.clone(),
-                file_action_key_expr(actions.reads_removes(source)),
+                file_action_key_field(column_updates),
+                file_action_key_expr(actions.reads_removes(source), column_updates),
             ));
         }
         if actions.metadata {
@@ -209,7 +206,7 @@ fn action_predicate(names: impl Iterator<Item = &'static str>) -> Predicate {
 }
 
 /// File identity used for replay.
-static FILE_ACTION_KEY_FIELD: LazyLock<StructField> = LazyLock::new(|| {
+fn file_action_key_field(_column_updates: bool) -> StructField {
     let schema = schema! {
         nullable "path": STRING,
         nullable "deletionVector": {
@@ -218,12 +215,32 @@ static FILE_ACTION_KEY_FIELD: LazyLock<StructField> = LazyLock::new(|| {
             nullable "offset": INTEGER,
         },
     };
+    #[cfg(feature = "column-updates-in-dev")]
+    let schema = if _column_updates {
+        schema! { ..(schema), nullable "columnFileSetId": STRING }
+    } else {
+        schema
+    };
     StructField::nullable(ACTION_KEY, schema)
-});
+}
 
 /// Builds the path/DV identity, referencing remove fields only when the source reads them.
-fn file_action_key_expr(includes_removes: bool) -> Expr {
-    let key_col_expr = |col: ColumnName| {
+fn file_action_key_expr(includes_removes: bool, _column_updates: bool) -> Expr {
+    let key_col_expr = |col: ColumnName, _data_type: DataType| {
+        #[cfg(feature = "column-updates-in-dev")]
+        if _column_updates {
+            let mut branches = vec![(
+                file_action_present(ADD_NAME),
+                joined_column_expr!("add", col.clone()),
+            )];
+            if includes_removes {
+                branches.push((
+                    file_action_present(REMOVE_NAME),
+                    joined_column_expr!("remove", col),
+                ));
+            }
+            return Expr::case_when(branches, null_lit(_data_type));
+        }
         let add = joined_column_expr!("add", col);
         if includes_removes {
             Expr::coalesce([add, joined_column_expr!("remove", col)])
@@ -231,18 +248,54 @@ fn file_action_key_expr(includes_removes: bool) -> Expr {
             add
         }
     };
-    let path = key_col_expr(column_name!("path"));
-    let storage_type = key_col_expr(column_name!("deletionVector.storageType"));
-    let fields = [
+    let path = key_col_expr(column_name!("path"), DataType::STRING);
+    let storage_type = key_col_expr(column_name!("deletionVector.storageType"), DataType::STRING);
+    let fields = vec![
         path.clone(),
         Expr::struct_with_nullability_from(
             [
                 storage_type.clone(),
-                key_col_expr(column_name!("deletionVector.pathOrInlineDv")),
-                key_col_expr(column_name!("deletionVector.offset")),
+                key_col_expr(
+                    column_name!("deletionVector.pathOrInlineDv"),
+                    DataType::STRING,
+                ),
+                key_col_expr(column_name!("deletionVector.offset"), DataType::INTEGER),
             ],
             Expr::from_pred(storage_type.is_not_null()),
         ),
     ];
+    #[cfg(feature = "column-updates-in-dev")]
+    let fields = if _column_updates {
+        let mut fields = fields;
+        let set_id = |action| {
+            Expr::case_when(
+                [(
+                    file_action_present(action),
+                    Expr::unary(
+                        UnaryExpressionOp::ColumnFileSetId,
+                        Expr::column(ColumnName::new([action, "columnFiles"])),
+                    ),
+                )],
+                null_lit(DataType::STRING),
+            )
+        };
+        let add = set_id(ADD_NAME);
+        fields.push(if includes_removes {
+            Expr::coalesce([add, set_id(REMOVE_NAME)])
+        } else {
+            add
+        });
+        fields
+    } else {
+        fields
+    };
     Expr::struct_with_nullability_from(fields, Expr::from_pred(path.is_not_null()))
+}
+
+#[cfg(feature = "column-updates-in-dev")]
+fn file_action_present(action: &str) -> Predicate {
+    Predicate::and(
+        Expr::column(ColumnName::new([action])).is_not_null(),
+        Expr::column(ColumnName::new([action, "path"])).is_not_null(),
+    )
 }

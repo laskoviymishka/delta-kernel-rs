@@ -22,9 +22,7 @@ use url::Url;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 #[cfg(feature = "column-updates-in-dev")]
-use crate::actions::{
-    ColumnFileDescriptor, ROW_COMMIT_VERSION_FIELD_ID, visitors::visit_column_files,
-};
+use crate::actions::{ColumnFileDescriptor, visitors::column_file_set_id};
 use crate::engine_data::{GetData, TypedGetData};
 #[cfg(feature = "column-updates-in-dev")]
 use crate::schema::ToSchema as _;
@@ -265,19 +263,7 @@ impl<'seen> FileActionDeduplicator<'seen> {
         row_index: usize,
         getter: &'a dyn GetData<'a>,
     ) -> KernelResult<Option<String>> {
-        let files = visit_column_files(row_index, getter)?.unwrap_or_default();
-        if files.is_empty() {
-            return Ok(None);
-        }
-        let mut owners = files
-            .into_iter()
-            .filter(|file| file.field_ids.contains(&ROW_COMMIT_VERSION_FIELD_ID));
-        match (owners.next(), owners.next()) {
-            (Some(owner), None) => Ok(Some(owner.location)),
-            _ => Err(crate::KernelError::invalid_struct_data(
-                "columnFiles must have exactly one descriptor owning field id 2147483539",
-            )),
-        }
+        column_file_set_id(row_index, getter)
     }
 
     /// Extracts the deletion vector unique ID if it exists.

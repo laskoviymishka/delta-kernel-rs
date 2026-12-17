@@ -209,6 +209,20 @@ pub enum UnaryExpressionOp {
     /// `MAP_LEN(map)`: the number of entries in a map, as an INTEGER. A NULL map yields NULL. An
     /// empty map yields `0`. A non-map input is an error.
     MapLen,
+    /// `COLUMN_FILE_SET_ID(columnFiles)`: the STRING location of the unique descriptor whose
+    /// `fieldIds` contains the row commit version field id `2147483539`. The input is an array of
+    /// structs with required `fieldIds: ARRAY<INTEGER>`, `location: STRING`, and
+    /// `fileSizeInBytes: LONG` members. Null elements or required members are errors.
+    ///
+    /// NULL and empty arrays yield NULL. A nonempty array with zero or multiple owning descriptors
+    /// fails with invalid struct data; repeated occurrences of the id in one descriptor count as
+    /// one owner. Descriptor order does not matter. Executors must validate all descriptors, not
+    /// select the first match or ignore malformed non-owning descriptors. Other input types fail.
+    /// In a plan, evaluate this validation before downstream filters, joins or aggregations can
+    /// discard input rows, including rows excluded by file statistics.
+    // TODO(#4490): Stabilize column update expression support.
+    #[cfg(feature = "column-updates-in-dev")]
+    ColumnFileSetId,
 }
 
 impl UnaryExpressionOp {
@@ -1468,6 +1482,8 @@ impl Display for UnaryExpressionOp {
             ToJson { .. } => write!(f, "TO_JSON"),
             UriEncodeFileLocation => write!(f, "URI_ENCODE_FILE_LOCATION"),
             MapLen => write!(f, "MAP_LEN"),
+            #[cfg(feature = "column-updates-in-dev")]
+            ColumnFileSetId => write!(f, "COLUMN_FILE_SET_ID"),
         }
     }
 }

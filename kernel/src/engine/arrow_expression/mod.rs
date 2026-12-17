@@ -18,6 +18,8 @@ use crate::schema::{DataType, PrimitiveType, SchemaRef};
 use crate::utils::require;
 use crate::{EngineData, EvaluationHandler, ExpressionEvaluator, PredicateEvaluator};
 
+#[cfg(feature = "column-updates-in-dev")]
+mod column_file_set_id;
 pub mod evaluate_expression;
 pub mod opaque;
 mod timestamp_timezone;

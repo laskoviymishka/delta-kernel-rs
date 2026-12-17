@@ -708,7 +708,8 @@ mod tests {
         let restored_files = add.column_by_name("columnFiles").unwrap();
         let original_files = original.column_by_name("columnFiles").unwrap();
         let expected_files =
-            crate::arrow::compute::cast(original_files.as_ref(), restored_files.data_type())?;
+            crate::arrow::compute::cast(original_files.as_ref(), restored_files.data_type())
+                .map_err(KernelError::from)?;
         assert_eq!(restored_files, &expected_files);
         let input = Arc::new(FilteredEngineData::try_new(input, vec![true, false, true])?);
         let mut output =

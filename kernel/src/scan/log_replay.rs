@@ -952,6 +952,8 @@ impl ScanLogReplayProcessor {
             final_selection,
             row_transform_exprs,
             self.partition_values_source(is_log_batch),
+            #[cfg(feature = "column-updates-in-dev")]
+            &self.state_info,
         )?;
         self.metrics
             .update_peak_hash_set_size(self.seen_file_keys.len());
@@ -1249,6 +1251,18 @@ mod tests {
     }
 
     #[cfg(feature = "column-updates-in-dev")]
+    fn column_file_identity_state() -> Result<StateInfo> {
+        let mut state = get_simple_state_info(schema_ref! { nullable "value": LONG }, vec![])?;
+        state.table_schema = schema_ref! {
+            (crate::schema::StructField::nullable("value", DataType::LONG).with_metadata([
+                (crate::schema::ColumnMetadataKey::ColumnMappingId.as_ref(),
+                    crate::schema::MetadataValue::Number(7)),
+            ])),
+        };
+        Ok(state)
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
     #[rstest]
     fn column_file_identity_cancels_replaced_scan_add(
         #[values(false, true)] checkpoint: bool,
@@ -1262,7 +1276,7 @@ mod tests {
         }
         let original = [("add", Some("cf1"))];
         let engine = SyncEngine::new();
-        let state = get_simple_state_info(schema_ref! { nullable "value": LONG }, vec![])?;
+        let state = column_file_identity_state()?;
         let mut processor = ScanLogReplayProcessor::new(
             &engine,
             Arc::new(state),
@@ -1303,7 +1317,7 @@ mod tests {
     ) -> Result<()> {
         // GIVEN: a base removal and ECU add share a path and unchanged DV.
         let engine = SyncEngine::new();
-        let state = get_simple_state_info(schema_ref! { nullable "value": LONG }, vec![])?;
+        let state = column_file_identity_state()?;
         let mut processor = ScanLogReplayProcessor::new(
             &engine,
             Arc::new(state),
@@ -1464,6 +1478,8 @@ mod tests {
         let batch = vec![add_batch_simple(COMMIT_READ_SCHEMA.clone())];
         let logical_schema = schema_ref! {};
         let state_info = Arc::new(StateInfo {
+            #[cfg(feature = "column-updates-in-dev")]
+            table_schema: logical_schema.clone(),
             logical_schema: logical_schema.clone(),
             physical_schema: logical_schema.clone(),
             physical_predicate: PhysicalPredicate::None,

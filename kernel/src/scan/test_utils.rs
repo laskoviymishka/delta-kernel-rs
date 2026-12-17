@@ -159,6 +159,8 @@ pub(crate) fn run_with_validate_callback<T: Clone>(
 ) {
     let logical_schema = logical_schema.unwrap_or_else(|| schema_ref! {});
     let state_info = Arc::new(StateInfo {
+        #[cfg(feature = "column-updates-in-dev")]
+        table_schema: logical_schema.clone(),
         logical_schema: logical_schema.clone(),
         physical_schema: logical_schema,
         physical_predicate: PhysicalPredicate::None,

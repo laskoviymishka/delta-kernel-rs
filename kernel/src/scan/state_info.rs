@@ -102,6 +102,9 @@ fn validate_stats_output_schema(
 /// All the state needed to process a scan.
 #[derive(Debug, Clone)]
 pub(crate) struct StateInfo {
+    // TODO(#4490): Validate ownership against the full schema, not only the projection.
+    #[cfg(feature = "column-updates-in-dev")]
+    pub(crate) table_schema: SchemaRef,
     /// The logical schema for this scan
     pub(crate) logical_schema: SchemaRef,
     /// The physical schema to read from parquet files
@@ -674,6 +677,8 @@ impl StateInfo {
             };
 
         Ok(StateInfo {
+            #[cfg(feature = "column-updates-in-dev")]
+            table_schema,
             logical_schema: logical_read_schema,
             physical_schema,
             physical_predicate,

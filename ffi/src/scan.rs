@@ -1119,6 +1119,93 @@ fn visit_scan_metadata_impl(
     Ok(true)
 }
 
+/// A column file's resolved read plan, borrowed for a column-files callback.
+///
+/// Every nested slice and the schema handle expire when the callback returns. The receiver must
+/// copy retained data and must not free or consume `physical_schema`.
+// TODO(#4490): Stabilize the column-update read plan before enabling ECU scans.
+#[cfg(feature = "column-updates-in-dev")]
+#[repr(C)]
+pub struct CScanColumnFile {
+    /// URI-encoded location, relative to the table root unless absolute.
+    pub location: KernelStringSlice,
+    /// Size of this column file in bytes.
+    pub file_size_in_bytes: i64,
+    /// All top-level mapping IDs owned by this file, including unprojected fields.
+    pub field_ids: crate::FfiSlice<i32>,
+    /// Borrowed schema handle for the nullable physical fields required by this scan.
+    ///
+    /// The receiver may visit the schema during the callback but must not free the handle.
+    pub physical_schema: Handle<SharedSchema>,
+}
+
+#[cfg(feature = "column-updates-in-dev")]
+impl Drop for CScanColumnFile {
+    fn drop(&mut self) {
+        unsafe { std::ptr::read(&self.physical_schema).drop_handle() };
+    }
+}
+
+/// Visits the resolved column files for each selected base file in scan metadata.
+///
+/// The callback runs once per selected base file, including files with no column files, in the
+/// same order as [`visit_scan_metadata`]. Correlate by visitation order, not path alone. Each call
+/// receives the complete column-file slice in kernel plan order. Locations, field IDs and schema
+/// handles are borrowed only for that callback; copy any data retained by the engine. Empty slices
+/// follow [`crate::FfiSlice`]'s null/length contract.
+///
+/// Read column files with their physical schemas and stitch by base-file row position before
+/// applying the deletion vector. Do not push predicates on covered fields into the base-file read.
+/// This accessor does not enable scans of column-update tables.
+///
+/// # Safety
+///
+/// Both handles must remain valid for this call and are borrowed, not consumed. The callback must
+/// be non-null, must not unwind, and must not retain borrowed pointers or consume schema handles.
+/// `engine_context` may be null; otherwise its validity is defined by the callback. The caller must
+/// keep the callback and its context valid until this function returns.
+#[cfg(feature = "column-updates-in-dev")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn visit_scan_metadata_column_files(
+    scan_metadata: Handle<SharedScanMetadata>,
+    engine: Handle<SharedExternEngine>,
+    engine_context: *mut c_void,
+    callback: unsafe extern "C" fn(
+        engine_context: *mut c_void,
+        base_file_path: KernelStringSlice,
+        column_files: crate::FfiSlice<CScanColumnFile>,
+    ),
+) -> ExternResult<bool> {
+    let result: KernelResult<bool> = catch_panic(|| {
+        let scan_metadata = unsafe { scan_metadata.as_ref() };
+        scan_metadata.visit_scan_files((engine_context, callback), |context, scan_file| {
+            let column_files: Vec<_> = scan_file
+                .column_files
+                .iter()
+                .map(|file| {
+                    let location = file.location();
+                    CScanColumnFile {
+                        location: kernel_string_slice!(location),
+                        file_size_in_bytes: file.file_size_in_bytes(),
+                        field_ids: unsafe { crate::FfiSlice::new_unsafe(file.field_ids()) },
+                        physical_schema: file.physical_schema().clone().into(),
+                    }
+                })
+                .collect();
+            let path = scan_file.path.as_str();
+            unsafe {
+                (context.1)(
+                    context.0,
+                    kernel_string_slice!(path),
+                    crate::FfiSlice::new_unsafe(&column_files),
+                )
+            };
+        })?;
+        Ok(true)
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
+}
+
 // === Arrow batch-mode scan metadata ===
 
 /// Result of [`scan_metadata_next_arrow`]: an Arrow C Data Interface batch, a selection
@@ -1222,6 +1309,261 @@ pub unsafe extern "C" fn free_scan_metadata_arrow_result(result: *mut ScanMetada
     drop(arrow_data);
     // CTransforms was heap-allocated; reconstitute the Box and drop it
     drop(unsafe { Box::from_raw(transforms) });
+}
+
+#[cfg(all(test, feature = "default-engine-base", feature = "arrow"))]
+mod scan_column_file_tests {
+    #[cfg(feature = "column-updates-in-dev")]
+    use std::ffi::c_void;
+    use std::ptr::NonNull;
+    use std::sync::Arc;
+
+    use delta_kernel::Expression;
+    use delta_kernel::arrow::array::StringArray;
+    use delta_kernel::engine::arrow_data::ArrowEngineData;
+    use delta_kernel::engine_data::FilteredEngineData;
+    use delta_kernel::scan::{ScanMetadata, scan_row_schema};
+    #[cfg(feature = "column-updates-in-dev")]
+    use delta_kernel::schema::SchemaRef;
+    use rstest::rstest;
+    use serde_json::json;
+    use test_utils::generate_batch;
+
+    use super::{
+        CDvInfo, CStringMap, SharedScanMetadata, Stats, free_scan_metadata, visit_scan_metadata,
+    };
+    #[cfg(feature = "column-updates-in-dev")]
+    use super::{CScanColumnFile, visit_scan_metadata_column_files};
+    #[cfg(feature = "column-updates-in-dev")]
+    use crate::FfiSlice;
+    use crate::ffi_test_utils::{ok_or_panic, setup_snapshot};
+    use crate::handle::Handle;
+    use crate::{KernelStringSlice, NullableCvoid, free_engine, free_snapshot};
+
+    extern "C" fn collect_paths(
+        context: NullableCvoid,
+        path: KernelStringSlice,
+        _: i64,
+        _: i64,
+        _: Option<&Stats>,
+        _: &CDvInfo,
+        _: Option<&Expression>,
+        _: &CStringMap,
+    ) {
+        let paths = unsafe { &mut *context.unwrap().cast::<Vec<String>>().as_ptr() };
+        paths.push(unsafe { path.try_to_string() }.unwrap());
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    struct CopiedColumnFile {
+        location: String,
+        size: i64,
+        ids: Vec<i32>,
+        schema: SchemaRef,
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    type CopiedPlans = Vec<(String, Vec<CopiedColumnFile>)>;
+
+    #[cfg(feature = "column-updates-in-dev")]
+    unsafe extern "C" fn collect_column_files(
+        context: *mut c_void,
+        path: KernelStringSlice,
+        files: FfiSlice<CScanColumnFile>,
+    ) {
+        let plans = unsafe { &mut *context.cast::<CopiedPlans>() };
+        let files = unsafe { files.try_as_slice() }.unwrap();
+        plans.push((
+            unsafe { path.try_to_string() }.unwrap(),
+            files
+                .iter()
+                .map(|file| CopiedColumnFile {
+                    location: unsafe { file.location.try_to_string() }.unwrap(),
+                    size: file.file_size_in_bytes,
+                    ids: unsafe { file.field_ids.try_as_slice() }.unwrap().to_vec(),
+                    schema: unsafe { file.physical_schema.clone_as_arc() },
+                })
+                .collect(),
+        ));
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    unsafe extern "C" fn ignore_column_files(
+        _: *mut c_void,
+        _: KernelStringSlice,
+        _: FfiSlice<CScanColumnFile>,
+    ) {
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn scan_metadata_column_files_preserve_payload_selection_and_schema_lifetimes(
+        #[values(false, true)] with_column_files: bool,
+        #[values(false, true)] full_projection: bool,
+        #[values(false, true)] mask_middle: bool,
+    ) {
+        // GIVEN: cached metadata isolates the FFI boundary without admitting an ECU table scan.
+        let fields: Vec<_> = [("a", 1), ("b", 2), ("c", 3)]
+            .into_iter()
+            .map(|(name, id)| {
+                json!({
+                    "name": name, "type": "integer", "nullable": false,
+                    "metadata": {
+                        "delta.columnMapping.id": id,
+                        "delta.columnMapping.physicalName": format!("physical_{name}")
+                    }
+                })
+            })
+            .collect();
+        let schema = json!({"type": "struct", "fields": fields});
+        let commit = [
+            json!({"protocol": {"minReaderVersion": 2, "minWriterVersion": 5}}),
+            json!({"metaData": {
+                "id": "ffi-column-files", "format": {"provider": "parquet", "options": {}},
+                "schemaString": schema.to_string(), "partitionColumns": [],
+                "configuration": {"delta.columnMapping.mode": "name"}
+            }}),
+        ]
+        .map(|action| action.to_string())
+        .join("\n");
+        let (engine, snapshot) = setup_snapshot(commit).await.unwrap();
+        let kernel_engine = unsafe { engine.as_ref() }.engine();
+        let snapshot_ref = unsafe { snapshot.clone_as_arc() };
+        let projection = if full_projection {
+            snapshot_ref.schema()
+        } else {
+            snapshot_ref.schema().project(&["a", "b"]).unwrap()
+        };
+        let scan = snapshot_ref
+            .scan_builder()
+            .with_schema(projection)
+            .build()
+            .unwrap();
+        let rows: Vec<_> = (0..3)
+            .map(|index| {
+                let files = if with_column_files {
+                    json!([
+                        {"fieldIds": [2, 3], "location": format!("{index}/values.parquet"),
+                         "fileSizeInBytes": 8},
+                        {"fieldIds": [1, 2147483539],
+                         "location": format!("{index}/versions.parquet"), "fileSizeInBytes": 4}
+                    ])
+                } else {
+                    json!([])
+                };
+                json!({
+                    "path": format!("base{index}.parquet"), "size": 20, "modificationTime": 0,
+                    "fileConstantValues": {"partitionValues": {}, "dataChange": true},
+                    "columnFiles": files
+                })
+                .to_string()
+            })
+            .collect();
+        let strings = generate_batch([("json", Arc::new(StringArray::from(rows)) as _)]).unwrap();
+        let cached = kernel_engine
+            .json_handler()
+            .parse_json(Box::new(ArrowEngineData::from(strings)), scan_row_schema())
+            .unwrap();
+        let mut batches = scan
+            .scan_metadata_from(kernel_engine.as_ref(), 0, [cached], None)
+            .unwrap();
+        let mut metadata: ScanMetadata = batches.next().unwrap().unwrap();
+        assert!(batches.next().is_none());
+        drop(batches);
+        let (data, _) = metadata.scan_files.into_parts();
+        assert_eq!(data.len(), 3);
+        metadata.scan_files =
+            FilteredEngineData::try_new(data, vec![true, !mask_middle, true]).unwrap();
+        let metadata: Handle<SharedScanMetadata> = Arc::new(metadata).into();
+
+        // WHEN: both metadata visitors borrow the same selected metadata batch.
+        let mut paths: Vec<String> = Vec::new();
+        assert!(ok_or_panic(unsafe {
+            visit_scan_metadata(
+                metadata.shallow_copy(),
+                engine.shallow_copy(),
+                Some(NonNull::from(&mut paths).cast()),
+                collect_paths,
+            )
+        }));
+        #[cfg(feature = "column-updates-in-dev")]
+        let mut plans: CopiedPlans = Vec::new();
+        #[cfg(feature = "column-updates-in-dev")]
+        unsafe {
+            assert!(ok_or_panic(visit_scan_metadata_column_files(
+                metadata.shallow_copy(),
+                engine.shallow_copy(),
+                (&mut plans as *mut CopiedPlans).cast(),
+                collect_column_files,
+            )));
+            assert!(ok_or_panic(visit_scan_metadata_column_files(
+                metadata.shallow_copy(),
+                engine.shallow_copy(),
+                std::ptr::null_mut(),
+                ignore_column_files,
+            )));
+        }
+        unsafe { free_scan_metadata(metadata) };
+
+        // THEN: selected-file order is unchanged and copied plans survive the borrowed payload.
+        let expected: Vec<_> = (0..3)
+            .filter(|index| !mask_middle || *index != 1)
+            .map(|index| format!("base{index}.parquet"))
+            .collect();
+        assert_eq!(paths, expected);
+        #[cfg(feature = "column-updates-in-dev")]
+        for ((path, files), expected_path) in plans.iter().zip(&paths) {
+            assert_eq!(path, expected_path);
+            assert_eq!(files.len(), if with_column_files { 2 } else { 0 });
+            let index = path
+                .strip_prefix("base")
+                .unwrap()
+                .split('.')
+                .next()
+                .unwrap();
+            for (file, suffix, size, ids, names) in [
+                (
+                    files.first(),
+                    "values.parquet",
+                    8,
+                    vec![2, 3],
+                    if full_projection {
+                        vec!["physical_b", "physical_c"]
+                    } else {
+                        vec!["physical_b"]
+                    },
+                ),
+                (
+                    files.get(1),
+                    "versions.parquet",
+                    4,
+                    vec![1, 2147483539],
+                    vec!["physical_a"],
+                ),
+            ] {
+                if let Some(file) = file {
+                    assert_eq!(file.location, format!("{index}/{suffix}"));
+                    assert_eq!(file.size, size);
+                    assert_eq!(file.ids, ids);
+                    assert_eq!(
+                        file.schema
+                            .fields()
+                            .map(|field| field.name().as_str())
+                            .collect::<Vec<_>>(),
+                        names
+                    );
+                    assert!(file.schema.fields().all(|field| field.is_nullable()));
+                    assert_eq!(Arc::strong_count(&file.schema), 1);
+                }
+            }
+        }
+        #[cfg(feature = "column-updates-in-dev")]
+        assert_eq!(plans.len(), paths.len());
+        unsafe {
+            free_snapshot(snapshot);
+            free_engine(engine);
+        }
+    }
 }
 
 #[cfg(test)]

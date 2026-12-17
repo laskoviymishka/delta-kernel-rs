@@ -40,6 +40,29 @@ pub(crate) struct ShapedParquetHandler {
 }
 
 impl ParquetHandler for ShapedParquetHandler {
+    #[cfg(feature = "column-updates-in-dev")]
+    // TODO(#4490): Stabilize column-update reads.
+    fn read_parquet_file_with_column_files(
+        &self,
+        file: &FileMeta,
+        base_schema: SchemaRef,
+        column_files: &[(FileMeta, SchemaRef)],
+        physical_schema: SchemaRef,
+        cancellation_token: Option<crate::CancellationTokenRef>,
+    ) -> crate::Result<FileDataReadResultIterator> {
+        let batches = self.inner.read_parquet_file_with_column_files(
+            file,
+            base_schema,
+            column_files,
+            physical_schema,
+            cancellation_token,
+        )?;
+        match self.shape {
+            ReadShape::AsIs => Ok(batches),
+            _ => Ok(Box::new(batches.flat_map(split_batch))),
+        }
+    }
+
     fn read_parquet_files(
         &self,
         files: &[FileMeta],

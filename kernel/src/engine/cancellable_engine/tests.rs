@@ -35,6 +35,48 @@ enum ReadApi {
     WithCancellation,
 }
 
+#[cfg(all(feature = "column-updates-in-dev", feature = "declarative-plans"))]
+#[rstest]
+fn column_file_reads_inherit_or_override_scope(
+    #[values(false, true)] explicit: bool,
+    #[values(false, true)] plan_fallback: bool,
+) {
+    // GIVEN: a recorder checking token identity before an unsupported underlying read.
+    let reads = RecordingReads::new(None);
+    let bound: CancellationTokenRef = if explicit {
+        Arc::new(TestCancellationToken::cancelled())
+    } else {
+        reads.token.clone()
+    };
+    let inner: Arc<dyn Engine> = if plan_fallback {
+        Arc::new(crate::engine::plans::PlanBasedEngine::new(
+            Some(Arc::new(reads.engine())),
+            Arc::new(crate::engine::sync::plan::SyncPlanExecutor::default()),
+        ))
+    } else {
+        Arc::new(reads.engine())
+    };
+    let engine = CancellableEngine::new(inner.as_ref(), bound);
+    let file = FileMeta::new(Url::parse("memory:///base.parquet").unwrap(), 0, 0);
+    let schema = schema_ref! { nullable "x": INTEGER };
+    // WHEN: the new entry point inherits the scope or receives an explicit replacement.
+    let result = engine
+        .parquet_handler()
+        .read_parquet_file_with_column_files(
+            &file,
+            schema.clone(),
+            &[],
+            schema,
+            explicit.then(|| reads.token.clone() as CancellationTokenRef),
+        );
+    // THEN: the recorder observes the correct token and the underlying error is preserved.
+    assert_eq!(*reads.events.lock().unwrap(), [Read::Parquet]);
+    assert!(matches!(
+        result,
+        Err(Error::Kernel(KernelError::Unsupported(_)))
+    ));
+}
+
 /// Starts a fixture read and erases successful values for shared assertions.
 fn start_read(
     engine: &dyn Engine,

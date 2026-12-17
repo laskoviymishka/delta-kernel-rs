@@ -263,6 +263,31 @@ impl EvaluationHandler for GeometryStatsHandler {
 }
 
 impl ParquetHandler for GeometryStatsHandler {
+    #[cfg(feature = "column-updates-in-dev")]
+    // TODO(#4490): Stabilize column-update reads.
+    fn read_parquet_file_with_column_files(
+        &self,
+        file: &FileMeta,
+        base_schema: SchemaRef,
+        column_files: &[(FileMeta, SchemaRef)],
+        physical_schema: SchemaRef,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> Result<FileDataReadResultIterator> {
+        let transform =
+            |schema: &SchemaRef| Arc::new(GeometryAsBinary.transform_struct(schema).into_owned());
+        let column_files: Vec<_> = column_files
+            .iter()
+            .map(|(file, schema)| (file.clone(), transform(schema)))
+            .collect();
+        self.parquet.read_parquet_file_with_column_files(
+            file,
+            transform(&base_schema),
+            &column_files,
+            transform(&physical_schema),
+            cancellation_token,
+        )
+    }
+
     fn read_parquet_files(
         &self,
         files: &[FileMeta],

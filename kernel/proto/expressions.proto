@@ -39,6 +39,13 @@ enum UnaryExpressionOp {
   UNARY_EXPRESSION_OP_TO_JSON = 1;
   UNARY_EXPRESSION_OP_URI_ENCODE_FILE_LOCATION = 2;
   UNARY_EXPRESSION_OP_MAP_LEN = 3;
+  // Nullable descriptor array -> nullable STRING. Select location by fieldIds membership of
+  // 2147483539, counting descriptors, not occurrences. NULL/empty arrays yield NULL. Validate
+  // required fieldIds/location/fileSizeInBytes and reject NULL elements. A nonempty array must
+  // have exactly one owning descriptor or fail with invalid struct data, never pick first.
+  // Evaluate validation before downstream filters, joins or aggregations discard input rows.
+  // Executors without column update support MUST reject this operation, not return NULL.
+  UNARY_EXPRESSION_OP_COLUMN_FILE_SET_ID = 4;
 }
 
 enum BinaryExpressionOp {

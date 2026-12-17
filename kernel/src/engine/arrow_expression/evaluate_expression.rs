@@ -330,6 +330,8 @@ pub fn evaluate_expression(
             let output_type = match op {
                 ToJson { .. } | UriEncodeFileLocation => DataType::STRING,
                 MapLen => DataType::INTEGER,
+                #[cfg(feature = "column-updates-in-dev")]
+                ColumnFileSetId => DataType::STRING,
             };
             if let Some(expected) = result_type
                 && *expected != output_type
@@ -351,6 +353,8 @@ pub fn evaluate_expression(
                     Ok(to_json_with_timestamp_formats(&input, formats)?)
                 }
                 UriEncodeFileLocation => map_changed_strings(&input, op, uri_encode_location),
+                #[cfg(feature = "column-updates-in-dev")]
+                ColumnFileSetId => super::column_file_set_id::evaluate(&input),
                 MapLen => {
                     as_map_array(&input, "MapLen")?;
                     Ok(length(&input)?)

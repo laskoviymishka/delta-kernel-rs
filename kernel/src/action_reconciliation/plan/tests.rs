@@ -31,7 +31,7 @@ use crate::{KernelError, Result, Snapshot};
 #[case::commit(ActionSource::Commit)]
 #[case::checkpoint(ActionSource::Checkpoint)]
 #[case::crc(ActionSource::Crc)]
-fn column_file_identity_declarative_guard(
+fn column_file_identity_declarative_key(
     #[case] source: ActionSource,
     #[values("columnUpdates-preview", "columnUpdates")] feature: &str,
     #[values(false, true)] file_actions: bool,
@@ -54,16 +54,19 @@ fn column_file_identity_declarative_guard(
     // WHEN: declarative replay attempts to construct its action key.
     let result = actions.key(source, &protocol);
 
-    // THEN: the gated file lane fails loudly instead of silently using a path/DV-only key.
-    if cfg!(feature = "column-updates-in-dev") && file_actions {
-        let error = result.unwrap_err();
-        assert!(matches!(
-            error.without_backtrace(),
-            KernelError::Unsupported(_)
-        ));
-        assert!(error.to_string().contains("does not support columnFiles"));
-    } else {
-        assert!(result.is_ok());
+    // THEN: all source and action selections can construct their portable key.
+    let (field, expression) = result.unwrap();
+    let uses_column_files = cfg!(feature = "column-updates-in-dev") && file_actions;
+    assert_eq!(
+        expression.to_string().contains("COLUMN_FILE_SET_ID"),
+        uses_column_files
+    );
+    assert_eq!(
+        format!("{field:?}").contains("columnFileSetId"),
+        uses_column_files
+    );
+    if !matches!(source, ActionSource::Commit) {
+        assert!(!expression.to_string().contains("remove"));
     }
 }
 
@@ -79,7 +82,9 @@ fn column_file_identity_non_ecu_declarative_key(#[case] source: ActionSource) {
     let result = ActionSet::live_adds().key(source, &protocol);
 
     // THEN: ordinary file replay remains available.
-    assert!(result.is_ok());
+    let (field, expression) = result.unwrap();
+    assert!(!expression.to_string().contains("COLUMN_FILE_SET_ID"));
+    assert!(!format!("{field:?}").contains("columnFileSetId"));
 }
 
 #[rstest]

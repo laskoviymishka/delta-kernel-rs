@@ -130,6 +130,26 @@ pub(crate) fn visit_column_files<'a>(
         .transpose()
 }
 
+#[cfg(feature = "column-updates-in-dev")]
+pub(crate) fn column_file_set_id<'a>(
+    row_index: usize,
+    getter: &'a dyn GetData<'a>,
+) -> KernelResult<Option<String>> {
+    let files = visit_column_files(row_index, getter)?.unwrap_or_default();
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let mut owners = files
+        .into_iter()
+        .filter(|file| file.field_ids.contains(&ROW_COMMIT_VERSION_FIELD_ID));
+    match (owners.next(), owners.next()) {
+        (Some(owner), None) => Ok(Some(owner.location)),
+        _ => Err(KernelError::invalid_struct_data(
+            "columnFiles must have exactly one descriptor owning field id 2147483539",
+        )),
+    }
+}
+
 /// Number of leaf getters that make up a back reference (`manifest`, `pos`).
 #[cfg(feature = "adaptive-metadata-in-dev")]
 const BACK_REFERENCE_GETTER_COUNT: usize = 2;

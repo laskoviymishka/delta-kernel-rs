@@ -702,6 +702,8 @@ fn visit_expression_impl(
                 UnaryExpressionOp::MapLen => {
                     (visitor.visit_map_len)(visitor.data, sibling_list_id, child_list_id)
                 }
+                #[allow(unreachable_patterns)]
+                _ => visit_unknown(visitor, sibling_list_id, &op.to_string()),
             }
         }
         Expression::Binary(BinaryExpression { op, left, right }) => {

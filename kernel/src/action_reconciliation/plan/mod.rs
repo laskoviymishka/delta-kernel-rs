@@ -15,3 +15,6 @@ pub(crate) const VERSION: &str = "version";
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "column-updates-in-dev"))]
+mod column_file_tests;

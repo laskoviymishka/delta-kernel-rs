@@ -574,6 +574,8 @@ impl From<&UnaryExpression> for proto_expr::UnaryExpression {
                 } => full_precision_timestamps,
                 UnaryExpressionOp::UriEncodeFileLocation => false,
                 UnaryExpressionOp::MapLen => false,
+                #[cfg(feature = "column-updates-in-dev")]
+                UnaryExpressionOp::ColumnFileSetId => false,
             },
         }
     }
@@ -715,6 +717,8 @@ impl From<UnaryExpressionOp> for proto_expr::UnaryExpressionOp {
                 proto_expr::UnaryExpressionOp::UriEncodeFileLocation
             }
             UnaryExpressionOp::MapLen => proto_expr::UnaryExpressionOp::MapLen,
+            #[cfg(feature = "column-updates-in-dev")]
+            UnaryExpressionOp::ColumnFileSetId => proto_expr::UnaryExpressionOp::ColumnFileSetId,
         }
     }
 }
@@ -2311,6 +2315,14 @@ mod tests {
         UnaryExpressionOp::MapLen,
         proto_expr::UnaryExpressionOp::MapLen,
         false
+    )]
+    #[cfg_attr(
+        feature = "column-updates-in-dev",
+        case::column_file_set_id(
+            UnaryExpressionOp::ColumnFileSetId,
+            proto_expr::UnaryExpressionOp::ColumnFileSetId,
+            false
+        )
     )]
     fn from_unary_expression(
         #[case] op: UnaryExpressionOp,

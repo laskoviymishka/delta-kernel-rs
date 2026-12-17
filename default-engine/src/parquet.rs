@@ -46,6 +46,10 @@ use crate::executor::TaskExecutor;
 use crate::file_stream::{FileOpenFuture, FileOpener, FileStream};
 use crate::stats::collect_stats;
 
+#[cfg(feature = "column-updates-in-dev")]
+// TODO(#4490): Stabilize column-update reads.
+mod column_files;
+
 #[derive(Debug)]
 pub struct DefaultParquetHandler<E: TaskExecutor> {
     store: Arc<DynObjectStore>,
@@ -277,6 +281,28 @@ async fn read_parquet_files_impl(
     buffer_size: usize,
     batch_size: usize,
 ) -> KernelResult<BoxStream<'static, KernelResult<Box<dyn EngineData>>>> {
+    let batches = read_parquet_record_batches(
+        store,
+        files,
+        physical_schema,
+        predicate,
+        buffer_size,
+        batch_size,
+    )
+    .await?;
+    Ok(batches
+        .map_ok(|batch| -> Box<dyn EngineData> { Box::new(ArrowEngineData::new(batch)) })
+        .boxed())
+}
+
+async fn read_parquet_record_batches(
+    store: Arc<DynObjectStore>,
+    files: Vec<FileMeta>,
+    physical_schema: SchemaRef,
+    predicate: Option<PredicateRef>,
+    buffer_size: usize,
+    batch_size: usize,
+) -> KernelResult<BoxStream<'static, KernelResult<RecordBatch>>> {
     if files.is_empty() {
         return Ok(Box::pin(stream::empty()));
     }
@@ -297,9 +323,7 @@ async fn read_parquet_files_impl(
             physical_schema.clone(),
             predicate,
         ));
-        let stream = FileStream::new(files, arrow_schema, file_opener)?.map_ok(
-            |record_batch| -> Box<dyn EngineData> { Box::new(ArrowEngineData::new(record_batch)) },
-        );
+        let stream = FileStream::new(files, arrow_schema, file_opener)?;
         return Ok(Box::pin(stream));
     }
 
@@ -313,15 +337,37 @@ async fn read_parquet_files_impl(
     // completion order rather than input order; `try_flatten` preserves row order within each file.
     let result_stream = stream::iter(file_futures)
         .buffer_unordered(buffer_size)
-        .try_flatten()
-        .map_ok(|record_batch| -> Box<dyn EngineData> {
-            Box::new(ArrowEngineData::new(record_batch))
-        });
+        .try_flatten();
 
     Ok(Box::pin(result_stream))
 }
 
 impl<E: TaskExecutor> ParquetHandler for DefaultParquetHandler<E> {
+    #[cfg(feature = "column-updates-in-dev")]
+    fn read_parquet_file_with_column_files(
+        &self,
+        file: &FileMeta,
+        base_schema: SchemaRef,
+        column_files: &[(FileMeta, SchemaRef)],
+        physical_schema: SchemaRef,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> delta_kernel::Result<FileDataReadResultIterator> {
+        let inputs = std::iter::once((file.clone(), base_schema))
+            .chain(column_files.iter().cloned())
+            .collect();
+        let future = column_files::read_column_files(
+            self.store.clone(),
+            inputs,
+            physical_schema,
+            self.batch_size.get(),
+        );
+        Ok(super::stream_future_to_cancellable_iter(
+            self.task_executor.clone(),
+            future,
+            cancellation_token,
+        )?)
+    }
+
     fn read_parquet_files(
         &self,
         files: &[FileMeta],

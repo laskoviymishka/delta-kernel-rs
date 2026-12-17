@@ -37,6 +37,8 @@ uuid = { version = "1.18.0", features = ["v4"] }
 
 [features]
 default = ["arrow", "rustls"]
+# TODO(#4490): Stabilize column-update reads.
+column-updates-in-dev = ["delta_kernel/column-updates-in-dev"]
 arrow = ["arrow-60"]
 arrow-60 = ["delta_kernel/arrow-60"]
 arrow-59 = ["delta_kernel/arrow-59"]

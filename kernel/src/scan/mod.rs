@@ -1803,6 +1803,9 @@ impl Scan {
 
         let physical_schema = self.physical_schema().clone();
         let logical_schema = self.logical_schema().clone();
+        #[cfg(feature = "column-updates-in-dev")]
+        // TODO(#4490): Stabilize column-update reads.
+        let cancellation_token = self.cancellation_token.clone();
         let result = scan_files_iter
             .map(move |scan_file| -> Result<_> {
                 let scan_file = scan_file?;
@@ -1824,11 +1827,35 @@ impl Scan {
                 // https://github.com/delta-io/delta-kernel-rs/issues/434 for more details.
                 //
                 // TODO(#860): we disable predicate pushdown until we support row indexes.
-                let read_result_iter = engine.parquet_handler().read_parquet_files(
-                    &[meta],
-                    physical_schema.clone(),
-                    None,
-                )?;
+                #[cfg(feature = "column-updates-in-dev")]
+                // TODO(#4490): Stabilize column-update reads.
+                let column_files = scan_file
+                    .column_files
+                    .iter()
+                    .map(|file| {
+                        let location = table_root.join(file.location()).map_err(KernelError::from)?;
+                        let size = file.file_size_in_bytes().try_into().map_err(|_| {
+                            KernelError::internal_error("Column file size must be nonnegative")
+                        })?;
+                        Ok((FileMeta::new(location, 0, size), file.physical_schema().clone()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let handler = engine.parquet_handler();
+                #[cfg(feature = "column-updates-in-dev")]
+                let read_result_iter = if !column_files.is_empty() {
+                    handler.read_parquet_file_with_column_files(
+                        &meta,
+                        scan_file.base_read_schema.clone(),
+                        &column_files,
+                        physical_schema.clone(),
+                        cancellation_token.clone(),
+                    )?
+                } else {
+                    handler.read_parquet_files(&[meta], physical_schema.clone(), None)?
+                };
+                #[cfg(not(feature = "column-updates-in-dev"))]
+                let read_result_iter =
+                    handler.read_parquet_files(&[meta], physical_schema.clone(), None)?;
 
                 let mut read_result_iter = read_result_iter.peekable();
 

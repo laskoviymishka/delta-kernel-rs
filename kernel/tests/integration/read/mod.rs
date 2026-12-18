@@ -1,5 +1,8 @@
 // Scan-metadata cancellation is a read-path concern, so its coverage lives alongside the other
 // read tests.
+#[cfg(feature = "column-updates-in-dev")]
+// TODO(#4490): Stabilize column-update reads.
+mod column_updates;
 mod scan_cancellation;
 mod schema_nullability;
 #[cfg(feature = "udt-in-dev")]

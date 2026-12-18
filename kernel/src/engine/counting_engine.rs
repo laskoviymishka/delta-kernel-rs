@@ -272,6 +272,18 @@ impl<T: ?Sized + JsonHandler> JsonHandler for CountingHandler<T> {
 }
 
 impl<T: ?Sized + ParquetHandler> ParquetHandler for CountingHandler<T> {
+    #[cfg(feature = "column-updates-in-dev")]
+    // TODO(#4490): Stabilize column-update reads.
+    forward_counted! {
+        fn read_parquet_file_with_column_files(
+            file: &FileMeta,
+            base_schema: SchemaRef,
+            column_files: &[(FileMeta, SchemaRef)],
+            physical_schema: SchemaRef,
+            cancellation_token: Option<CancellationTokenRef>,
+        ) -> crate::Result<FileDataReadResultIterator>;
+    }
+
     forward_counted! {
         fn read_parquet_files(
             files: &[FileMeta],

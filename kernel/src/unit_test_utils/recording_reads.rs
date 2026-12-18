@@ -249,6 +249,28 @@ impl JsonHandler for RecordingReads {
 }
 
 impl ParquetHandler for RecordingReads {
+    #[cfg(feature = "column-updates-in-dev")]
+    // TODO(#4490): Stabilize column-update reads.
+    fn read_parquet_file_with_column_files(
+        &self,
+        file: &FileMeta,
+        base_schema: SchemaRef,
+        column_files: &[(FileMeta, SchemaRef)],
+        physical_schema: SchemaRef,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> crate::Result<FileDataReadResultIterator> {
+        self.record(Read::Parquet, &cancellation_token)?;
+        self.inner
+            .parquet_handler()
+            .read_parquet_file_with_column_files(
+                file,
+                base_schema,
+                column_files,
+                physical_schema,
+                cancellation_token,
+            )
+    }
+
     plain_reads! {
         /// Records an unscoped Parquet read.
         fn read_parquet_files, read_parquet_files_with_cancellation(

@@ -1,4 +1,4 @@
-//! [`MeteredParquetHandler`] wraps any [`ParquetHandler`] so its `read_parquet_files`
+//! [`MeteredParquetHandler`] wraps any [`ParquetHandler`] so its Parquet data reads
 //! emits the kernel's standard `ParquetReadCompleted` span, carrying
 //! `(num_files, bytes_read)` exactly once when the returned iterator is exhausted or
 //! dropped. `read_parquet_footer` and `write_parquet_file` pass through.
@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// Decorator over an engine-provided `Arc<dyn ParquetHandler>` that emits a
-/// `ParquetReadCompleted` span on every `read_parquet_files` call.
+/// `ParquetReadCompleted` span on every Parquet data read, including stitched reads.
 /// `read_parquet_footer` and `write_parquet_file` are pass-through and emit nothing.
 pub struct MeteredParquetHandler {
     inner: Arc<dyn ParquetHandler>,
@@ -61,6 +61,30 @@ impl MeteredParquetHandler {
 }
 
 impl ParquetHandler for MeteredParquetHandler {
+    #[cfg(feature = "column-updates-in-dev")]
+    // TODO(#4490): Stabilize column-update reads.
+    fn read_parquet_file_with_column_files(
+        &self,
+        file: &FileMeta,
+        base_schema: SchemaRef,
+        column_files: &[(FileMeta, SchemaRef)],
+        physical_schema: SchemaRef,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> crate::Result<FileDataReadResultIterator> {
+        let operation_id = MetricId::new();
+        let inner = self.inner.read_parquet_file_with_column_files(
+            file,
+            base_schema,
+            column_files,
+            physical_schema,
+            cancellation_token,
+        )?;
+        let files: Vec<_> = std::iter::once(file.clone())
+            .chain(column_files.iter().map(|(file, _)| file.clone()))
+            .collect();
+        Ok(Self::meter(operation_id, &files, inner))
+    }
+
     fn read_parquet_files(
         &self,
         files: &[FileMeta],
@@ -129,9 +153,29 @@ mod tests {
         /// Set when the cancellation-aware read variant is invoked, so a test can assert the
         /// metered wrapper forwards to it (rather than the plain read).
         cancellation_read_called: std::sync::atomic::AtomicBool,
+        #[cfg(feature = "column-updates-in-dev")]
+        column_read_failure: bool,
     }
 
     impl ParquetHandler for StubParquetHandler {
+        #[cfg(feature = "column-updates-in-dev")]
+        fn read_parquet_file_with_column_files(
+            &self,
+            _file: &FileMeta,
+            _base_schema: SchemaRef,
+            _column_files: &[(FileMeta, SchemaRef)],
+            _physical_schema: SchemaRef,
+            _cancellation_token: Option<CancellationTokenRef>,
+        ) -> crate::Result<FileDataReadResultIterator> {
+            if self.column_read_failure {
+                Ok(Box::new(std::iter::once(Err(
+                    crate::KernelError::internal_error("column read failed"),
+                ))))
+            } else {
+                Ok(Box::new(std::iter::empty()))
+            }
+        }
+
         fn read_parquet_files(
             &self,
             _files: &[FileMeta],
@@ -182,6 +226,49 @@ mod tests {
 
     fn delta_schema() -> SchemaRef {
         schema_ref! { nullable "x": INTEGER }
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    #[rstest::rstest]
+    fn column_file_reads_meter_all_inputs_once(
+        #[values(false, true)] drop_early: bool,
+        #[values(false, true)] failure: bool,
+    ) {
+        // GIVEN: one base and two update inputs through the metered handler.
+        let (reporter, _guard) = install_capture();
+        let handler = MeteredParquetHandler::new(Arc::new(StubParquetHandler {
+            column_read_failure: failure,
+            ..Default::default()
+        }));
+        let base = fake_file("base.parquet", 256);
+        let columns = vec![
+            (fake_file("wide.parquet", 1024), delta_schema()),
+            (fake_file("narrow.parquet", 128), delta_schema()),
+        ];
+        let mut batches = handler
+            .read_parquet_file_with_column_files(
+                &base,
+                delta_schema(),
+                &columns,
+                delta_schema(),
+                None,
+            )
+            .unwrap();
+        assert!(reporter.events().is_empty());
+        // WHEN: the stitched read completes, fails, or is abandoned.
+        if !drop_early {
+            assert_eq!(batches.next().is_some_and(|batch| batch.is_err()), failure);
+            assert!(batches.next().is_none());
+        }
+        drop(batches);
+        // THEN: one operation accounts for each input exactly once.
+        let events = reporter.events();
+        assert_eq!(events.len(), 1);
+        let MetricEvent::ParquetReadCompleted(event) = &events[0] else {
+            panic!("expected a Parquet read completion");
+        };
+        assert_eq!(event.num_files, 3);
+        assert_eq!(event.bytes_read, 1408);
     }
 
     #[test]

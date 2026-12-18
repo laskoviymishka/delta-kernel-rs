@@ -36,6 +36,30 @@ impl PlanBasedParquetHandler {
 }
 
 impl ParquetHandler for PlanBasedParquetHandler {
+    #[cfg(feature = "column-updates-in-dev")]
+    // TODO(#4490): Stabilize column-update reads.
+    fn read_parquet_file_with_column_files(
+        &self,
+        file: &FileMeta,
+        base_schema: SchemaRef,
+        column_files: &[(FileMeta, SchemaRef)],
+        physical_schema: SchemaRef,
+        cancellation_token: Option<crate::CancellationTokenRef>,
+    ) -> crate::Result<FileDataReadResultIterator> {
+        let fallback = self.fallback.as_ref().ok_or_else(|| {
+            KernelError::unsupported(
+                "PlanBasedParquetHandler requires a fallback handler for column-file reads",
+            )
+        })?;
+        fallback.read_parquet_file_with_column_files(
+            file,
+            base_schema,
+            column_files,
+            physical_schema,
+            cancellation_token,
+        )
+    }
+
     fn read_parquet_files(
         &self,
         files: &[FileMeta],
@@ -98,6 +122,20 @@ mod tests {
             Arc::new(SyncPlanExecutor::default()),
             Some(SyncEngine::new().parquet_handler()),
         )
+    }
+
+    #[cfg(feature = "column-updates-in-dev")]
+    #[test]
+    fn column_file_reads_without_fallback_are_unsupported() {
+        let handler = PlanBasedParquetHandler::new(Arc::new(SyncPlanExecutor::default()), None);
+        let file = FileMeta::new(Url::parse("memory:///base.parquet").unwrap(), 0, 0);
+        let schema = schema_ref! { nullable "value": LONG };
+        let result =
+            handler.read_parquet_file_with_column_files(&file, schema.clone(), &[], schema, None);
+        assert!(matches!(
+            result,
+            Err(crate::Error::Kernel(crate::KernelError::Unsupported(_)))
+        ));
     }
 
     fn single_column_batch() -> RecordBatch {
